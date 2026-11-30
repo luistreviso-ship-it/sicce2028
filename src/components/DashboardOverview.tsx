@@ -1,28 +1,22 @@
 import React, { useMemo } from 'react';
 import {
-  Landmark,
-  Flag,
-  Building2,
-  CalendarClock,
   FileCheck2,
   ArrowRight,
   Database,
   BarChart3,
   ClipboardCheck,
+  Layers,
 } from 'lucide-react';
 import {
   AppRoute,
   Candidature,
   CandidatureModuleType,
   PadronRecord,
-  SeatParameters,
-  UserProfile,
 } from '../types/electoral';
 
 interface DashboardOverviewProps {
-  currentUser: UserProfile;
-  seatParams: SeatParameters;
   padronCatalog: PadronRecord[];
+  padronTotalCount?: number;
   candidatures: Candidature[];
   onNavigate: (route: AppRoute) => void;
 }
@@ -36,26 +30,25 @@ const MODULE_LABELS: Record<CandidatureModuleType, string> = {
   SECCIONAL_ANR: 'Seccionales ANR',
 };
 
-function daysUntil(dateStr: string): number {
-  const target = new Date(`${dateStr}T23:59:59`);
-  const now = new Date();
-  return Math.ceil((target.getTime() - now.getTime()) / (1000 * 60 * 60 * 24));
-}
-
 export const DashboardOverview: React.FC<DashboardOverviewProps> = ({
-  currentUser,
-  seatParams,
   padronCatalog,
+  padronTotalCount,
   candidatures,
   onNavigate,
 }) => {
   const stats = useMemo(() => {
     const total = candidatures.length;
     const completas = candidatures.filter((c) => c.isComplete).length;
-    const incompletas = candidatures.filter((c) => !c.isComplete).length;
+    const incompletas = candidatures.filter(
+      (c) => !c.isComplete || c.reviewStatus === 'INCOMPLETA'
+    ).length;
     const aprobadas = candidatures.filter((c) => c.reviewStatus === 'APROBADA').length;
-    const pendientes = candidatures.filter((c) => c.reviewStatus === 'PENDIENTE').length;
-    const observadas = candidatures.filter((c) => c.reviewStatus === 'OBSERVADA').length;
+    const pendientes = candidatures.filter(
+      (c) => c.isComplete && c.reviewStatus === 'PENDIENTE'
+    ).length;
+    const observadas = candidatures.filter(
+      (c) => c.isComplete && c.reviewStatus === 'OBSERVADA'
+    ).length;
 
     const totalCandidatos = candidatures.reduce((sum, c) => sum + c.totalCandidates, 0);
     const totalRequeridos = candidatures.reduce((sum, c) => sum + c.requiredCandidates, 0);
@@ -136,38 +129,7 @@ export const DashboardOverview: React.FC<DashboardOverviewProps> = ({
     };
   }, [candidatures]);
 
-  const padronCount = padronCatalog.length;
-
-  const moduleCards = [
-    {
-      title: 'Autoridades Nacionales',
-      description: `Presidente/Vice, Senadores (${seatParams.senadoresTitulares}T/${seatParams.senadoresSuplentes}S), Diputados por Dpto. y Gobernador + Junta Dptal.`,
-      date: seatParams.deadlineNacional,
-      days: daysUntil(seatParams.deadlineNacional),
-      route: 'nacional' as AppRoute,
-      icon: Landmark,
-      cta: 'Abrir Módulo Nacional',
-    },
-    {
-      title: 'Candidaturas ANR',
-      description: `Presidente ANR, Junta de Gobierno Nacional (${seatParams.juntaGobNacionalTitulares}T/${seatParams.juntaGobNacionalSuplentes}S) y 18 Segmentos Regionales.`,
-      date: seatParams.deadlineAnr,
-      days: daysUntil(seatParams.deadlineAnr),
-      route: 'anr' as AppRoute,
-      icon: Flag,
-      cta: 'Abrir Módulo ANR',
-    },
-    {
-      title: 'Seccionales ANR',
-      description:
-        'Cuerpo único: Presidente de Seccional, Miembros Titulares/Suplentes y Convencionales por Seccional.',
-      date: seatParams.deadlineSeccional,
-      days: daysUntil(seatParams.deadlineSeccional),
-      route: 'seccionales' as AppRoute,
-      icon: Building2,
-      cta: 'Abrir Módulo Seccionales',
-    },
-  ];
+  const padronCount = padronTotalCount ?? padronCatalog.length;
 
   return (
     <div className="space-y-6">
@@ -187,15 +149,15 @@ export const DashboardOverview: React.FC<DashboardOverviewProps> = ({
 
         <div className="bg-white border border-slate-200 rounded-xl p-5">
           <p className="text-xs font-medium text-slate-500">Estado de Revisión</p>
-          <p className="text-2xl font-bold font-mono tabular-nums text-slate-900 mt-1">
+          <p className="text-2xl font-bold font-mono tabular-nums text-emerald-700 mt-1">
             {stats.aprobadas}{' '}
             <span className="text-xs font-sans font-normal text-slate-500">aprobadas</span>
           </p>
           <p className="text-xs text-slate-500 mt-1 tabular-nums">
-            {stats.pendientes} pendientes ·{' '}
-            <span className={stats.observadas > 0 ? 'text-red-700 font-semibold' : ''}>
-              {stats.observadas} observadas
-            </span>
+            <span className="text-amber-700 font-semibold">{stats.observadas} observadas</span>
+            {' · '}
+            <span className="text-red-700 font-semibold">{stats.incompletas} incompletas</span>
+            {stats.pendientes > 0 ? ` · ${stats.pendientes} pendientes` : ''}
           </p>
         </div>
 
@@ -218,60 +180,6 @@ export const DashboardOverview: React.FC<DashboardOverviewProps> = ({
           <p className="text-xs text-slate-500 mt-1 tabular-nums">
             afiliados indexados por cédula
           </p>
-        </div>
-      </div>
-
-      {/* Unified Registration Modules & Electoral Deadlines */}
-      <div className="space-y-3">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <h2 className="text-sm font-bold text-slate-900 flex items-center gap-2">
-            <CalendarClock className="w-4 h-4 text-[#B91C1C]" />
-            Módulos de Carga y Calendario Electoral
-          </h2>
-          {currentUser.role === 'admin' && (
-            <button
-              type="button"
-              onClick={() => onNavigate('parametros')}
-              className="text-xs font-semibold text-[#B91C1C] hover:underline cursor-pointer"
-            >
-              Configurar Plazos y Escaños
-            </button>
-          )}
-        </div>
-
-        <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
-          {moduleCards.map((card) => {
-            const Icon = card.icon;
-            const urgent = card.days <= 30;
-            return (
-              <div
-                key={card.route}
-                className="bg-white border border-slate-200 rounded-xl p-5 flex flex-col justify-between space-y-4"
-              >
-                <div className="space-y-2">
-                  <div className="flex items-center justify-between gap-2">
-                    <Icon className="w-5 h-5 text-[#B91C1C]" />
-                    <span
-                      className={`text-[11px] font-mono font-bold tabular-nums ${
-                        urgent ? 'text-red-700' : 'text-emerald-700'
-                      }`}
-                    >
-                      {card.days > 0 ? `${card.days}d · ${card.date}` : `Vencido · ${card.date}`}
-                    </span>
-                  </div>
-                  <h3 className="text-sm font-bold text-slate-900">{card.title}</h3>
-                  <p className="text-xs text-slate-600 leading-relaxed">{card.description}</p>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => onNavigate(card.route)}
-                  className="w-full py-2 px-4 bg-[#B91C1C] text-white text-xs font-semibold rounded-lg hover:bg-[#991B1B] cursor-pointer whitespace-nowrap"
-                >
-                  {card.cta}
-                </button>
-              </div>
-            );
-          })}
         </div>
       </div>
 
@@ -367,7 +275,22 @@ export const DashboardOverview: React.FC<DashboardOverviewProps> = ({
       </div>
 
       {/* Quick Access Bar */}
-      <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+        <button
+          type="button"
+          onClick={() => onNavigate('candidaturas')}
+          className="bg-white border border-slate-200 rounded-xl p-4 text-left hover:border-slate-300 transition-colors flex items-center justify-between gap-3 cursor-pointer"
+        >
+          <div className="flex items-center gap-3">
+            <Layers className="w-5 h-5 text-[#B91C1C] shrink-0" />
+            <div>
+              <p className="text-xs font-bold text-slate-900">Candidaturas</p>
+              <p className="text-[11px] text-slate-500">Observadas, Incompletas y Aprobadas</p>
+            </div>
+          </div>
+          <ArrowRight className="w-4 h-4 text-slate-400 shrink-0" />
+        </button>
+
         <button
           type="button"
           onClick={() => onNavigate('fiscalizacion')}
@@ -377,7 +300,7 @@ export const DashboardOverview: React.FC<DashboardOverviewProps> = ({
             <ClipboardCheck className="w-5 h-5 text-[#B91C1C] shrink-0" />
             <div>
               <p className="text-xs font-bold text-slate-900">Fiscalización Tribunal</p>
-              <p className="text-[11px] text-slate-500">Checklist documental y recibo independiente</p>
+              <p className="text-[11px] text-slate-500">Checklist documental y recibo</p>
             </div>
           </div>
           <ArrowRight className="w-4 h-4 text-slate-400 shrink-0" />
@@ -392,7 +315,7 @@ export const DashboardOverview: React.FC<DashboardOverviewProps> = ({
             <FileCheck2 className="w-5 h-5 text-slate-700 shrink-0" />
             <div>
               <p className="text-xs font-bold text-slate-900">Reportes e Informes</p>
-              <p className="text-[11px] text-slate-500">Nóminas, recibos de candidaturas y Excel</p>
+              <p className="text-[11px] text-slate-500">Nóminas, recibos y Excel</p>
             </div>
           </div>
           <ArrowRight className="w-4 h-4 text-slate-400 shrink-0" />
@@ -407,7 +330,7 @@ export const DashboardOverview: React.FC<DashboardOverviewProps> = ({
             <Database className="w-5 h-5 text-slate-700 shrink-0" />
             <div>
               <p className="text-xs font-bold text-slate-900">Base PadronANR</p>
-              <p className="text-[11px] text-slate-500">Consulta de afiliados e importación</p>
+              <p className="text-[11px] text-slate-500">Consulta de padrón (solo lectura)</p>
             </div>
           </div>
           <ArrowRight className="w-4 h-4 text-slate-400 shrink-0" />

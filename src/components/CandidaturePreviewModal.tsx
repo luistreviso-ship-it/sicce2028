@@ -146,16 +146,20 @@ export const CandidaturePreviewModal: React.FC<CandidaturePreviewModalProps> = (
               </span>
               <span
                 className={`text-[11px] font-bold px-2.5 py-0.5 rounded border ${
-                  draft.isComplete && draft.reviewStatus !== 'OBSERVADA'
-                    ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
-                    : 'border-red-200 bg-red-50 text-red-700'
+                  !draft.isComplete || draft.reviewStatus === 'INCOMPLETA'
+                    ? 'border-red-300 bg-red-50 text-red-800'
+                    : draft.reviewStatus === 'OBSERVADA'
+                      ? 'border-amber-300 bg-amber-50 text-amber-800'
+                      : 'border-emerald-200 bg-emerald-50 text-emerald-800'
                 }`}
               >
-                {draft.isComplete
-                  ? draft.reviewStatus === 'OBSERVADA'
-                    ? `Completa · En Observación (${draft.totalCandidates}/${draft.requiredCandidates})`
-                    : `Completa (${draft.totalCandidates}/${draft.requiredCandidates})`
-                  : `Incompleta con Observaciones (${draft.totalCandidates}/${draft.requiredCandidates})`}
+                {!draft.isComplete || draft.reviewStatus === 'INCOMPLETA'
+                  ? `Incompleta (${draft.totalCandidates}/${draft.requiredCandidates})`
+                  : draft.reviewStatus === 'OBSERVADA'
+                    ? `Observada (${draft.totalCandidates}/${draft.requiredCandidates})`
+                    : draft.reviewStatus === 'APROBADA'
+                      ? `Aprobada (${draft.totalCandidates}/${draft.requiredCandidates})`
+                      : `Completa (${draft.totalCandidates}/${draft.requiredCandidates})`}
               </span>
             </div>
 
@@ -346,8 +350,10 @@ export const CandidaturePreviewModal: React.FC<CandidaturePreviewModalProps> = (
                             <td className="py-1.5 px-2">
                               {editable ? (
                                 <div className="space-y-1">
-                                  {(slot.hasAgeObservation || slot.hasSeccionalObservation) && (
-                                    <span className="inline-block text-[10px] font-bold text-red-700 bg-red-50 border border-red-200 px-1.5 py-0.5 rounded">
+                                  {(slot.hasAgeObservation ||
+                                    slot.hasSeccionalObservation ||
+                                    slot.hasPartyObservation) && (
+                                    <span className="inline-block text-[10px] font-bold text-amber-800 bg-amber-50 border border-amber-300 px-1.5 py-0.5 rounded">
                                       {slot.observacion}
                                     </span>
                                   )}
@@ -365,7 +371,7 @@ export const CandidaturePreviewModal: React.FC<CandidaturePreviewModalProps> = (
                                     placeholder="Sin observación"
                                     className={`w-full min-w-[160px] px-2 py-1 border rounded bg-white ${
                                       (cand.observacion || '').trim()
-                                        ? 'border-red-300 text-red-700 font-medium'
+                                        ? 'border-amber-300 text-amber-800 font-medium'
                                         : 'border-slate-200 text-slate-800'
                                     }`}
                                   />
@@ -374,7 +380,7 @@ export const CandidaturePreviewModal: React.FC<CandidaturePreviewModalProps> = (
                                 <span
                                   className={
                                     slot.observacion !== 'Sin observación' && !slot.isEmpty
-                                      ? 'text-red-700 font-semibold'
+                                      ? 'text-amber-800 font-semibold'
                                       : 'text-slate-700'
                                   }
                                 >

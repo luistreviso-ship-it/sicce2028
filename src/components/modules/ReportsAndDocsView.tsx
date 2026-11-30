@@ -274,7 +274,7 @@ export const ReportsAndDocsView: React.FC<ReportsAndDocsViewProps> = ({
         </div>
         <div className="bg-white border border-slate-200 rounded-xl p-4">
           <p className="text-[11px] font-medium text-slate-500">En Observación</p>
-          <p className="text-xl font-bold font-mono tabular-nums text-red-700 mt-0.5">
+          <p className="text-xl font-bold font-mono tabular-nums text-amber-700 mt-0.5">
             {summaryKpis.observadas}
           </p>
         </div>
@@ -325,8 +325,8 @@ export const ReportsAndDocsView: React.FC<ReportsAndDocsViewProps> = ({
             <option value="INCOMPLETAS">Solo Incompletas</option>
           </select>
 
-          <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-lg">
-            {(['TODAS', 'PENDIENTE', 'APROBADA', 'OBSERVADA'] as const).map((st) => (
+          <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-100 rounded-lg">
+            {(['TODAS', 'OBSERVADA', 'INCOMPLETA', 'APROBADA', 'PENDIENTE'] as const).map((st) => (
               <button
                 key={st}
                 type="button"
@@ -387,11 +387,13 @@ export const ReportsAndDocsView: React.FC<ReportsAndDocsViewProps> = ({
                         c.reviewStatus === 'APROBADA'
                           ? 'bg-emerald-100 text-emerald-800'
                           : c.reviewStatus === 'OBSERVADA'
-                            ? 'bg-red-100 text-red-700'
-                            : 'bg-slate-100 text-slate-700'
+                            ? 'bg-amber-100 text-amber-900'
+                            : c.reviewStatus === 'INCOMPLETA' || !c.isComplete
+                              ? 'bg-red-100 text-red-800'
+                              : 'bg-slate-100 text-slate-700'
                       }`}
                     >
-                      {c.reviewStatus}
+                      {!c.isComplete ? 'INCOMPLETA' : c.reviewStatus}
                     </span>
                   </div>
                   <div className="flex items-center justify-between text-[11px] font-mono text-slate-500 mt-1.5 tabular-nums">
@@ -698,8 +700,10 @@ export const ReportsAndDocsView: React.FC<ReportsAndDocsViewProps> = ({
                         selected.reviewStatus === 'APROBADA'
                           ? 'text-emerald-700'
                           : selected.reviewStatus === 'OBSERVADA'
-                            ? 'text-red-700'
-                            : 'text-slate-700'
+                            ? 'text-amber-700'
+                            : selected.reviewStatus === 'INCOMPLETA' || !selected.isComplete
+                              ? 'text-red-700'
+                              : 'text-slate-700'
                       }`}
                     >
                       {selected.reviewStatus === 'APROBADA' && (
@@ -708,9 +712,13 @@ export const ReportsAndDocsView: React.FC<ReportsAndDocsViewProps> = ({
                       {selected.reviewStatus === 'OBSERVADA' && (
                         <AlertTriangle className="w-4 h-4" />
                       )}
-                      {selected.reviewStatus === 'PENDIENTE' && <Clock className="w-4 h-4" />}
-                      {selected.reviewStatus}
-                      {!selected.isComplete && ' (Incompleta)'}
+                      {(selected.reviewStatus === 'INCOMPLETA' || !selected.isComplete) && (
+                        <AlertTriangle className="w-4 h-4" />
+                      )}
+                      {selected.reviewStatus === 'PENDIENTE' && selected.isComplete && (
+                        <Clock className="w-4 h-4" />
+                      )}
+                      {!selected.isComplete ? 'INCOMPLETA' : selected.reviewStatus}
                     </span>
                   </div>
 
@@ -724,7 +732,7 @@ export const ReportsAndDocsView: React.FC<ReportsAndDocsViewProps> = ({
                         placeholder="Observaciones del Tribunal / Revisor..."
                         className={`w-full px-3 py-2 bg-white border rounded-lg text-xs ${
                           reviewComment.trim()
-                            ? 'border-red-300 text-red-700 font-medium'
+                            ? 'border-amber-300 text-amber-900 font-medium'
                             : 'border-slate-300 text-slate-900'
                         }`}
                       />
@@ -734,8 +742,7 @@ export const ReportsAndDocsView: React.FC<ReportsAndDocsViewProps> = ({
                       {!selected.isComplete && (
                         <p className="text-[11px] text-red-700 font-medium">
                           Lista incompleta ({selected.totalCandidates}/{selected.requiredCandidates}{' '}
-                          escaños): solo puede permanecer en estado OBSERVADA hasta completar los
-                          escaños.
+                          escaños): permanece en estado INCOMPLETA hasta completar los escaños.
                         </p>
                       )}
                       <div className="flex flex-wrap gap-2">
@@ -747,14 +754,25 @@ export const ReportsAndDocsView: React.FC<ReportsAndDocsViewProps> = ({
                         >
                           Aprobar Lista Oficial
                         </button>
-                        <button
-                          type="button"
-                          disabled={reviewing}
-                          onClick={() => void handleReviewAction('OBSERVADA')}
-                          className="px-3.5 py-1.5 bg-[#B91C1C] text-white text-xs font-semibold rounded-lg hover:bg-[#991B1B] cursor-pointer whitespace-nowrap"
-                        >
-                          Guardar Observaciones
-                        </button>
+                        {selected.isComplete ? (
+                          <button
+                            type="button"
+                            disabled={reviewing}
+                            onClick={() => void handleReviewAction('OBSERVADA')}
+                            className="px-3.5 py-1.5 bg-amber-500 text-slate-950 text-xs font-semibold rounded-lg hover:bg-amber-600 cursor-pointer whitespace-nowrap"
+                          >
+                            Guardar Observaciones
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            disabled={reviewing}
+                            onClick={() => void handleReviewAction('INCOMPLETA')}
+                            className="px-3.5 py-1.5 bg-red-700 text-white text-xs font-semibold rounded-lg hover:bg-red-800 cursor-pointer whitespace-nowrap"
+                          >
+                            Guardar Nota en Incompleta
+                          </button>
+                        )}
                       </div>
                     </>
                   ) : (

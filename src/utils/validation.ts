@@ -22,12 +22,33 @@ export interface CandidateEligibilityResult {
   blockingValid: boolean;
   ageValid: boolean;
   seccionalValid: boolean;
+  partyValid: boolean;
+  deptValid: boolean;
+  affiliationValid: boolean;
   errors: string[];
   blockingErrors: string[];
   ageErrors: string[];
   seccionalErrors: string[];
+  partyErrors: string[];
+  deptErrors: string[];
+  affiliationErrors: string[];
   ageYears: number | null;
   affiliationYears: number | null;
+}
+
+export const QUOTA_YOUTH_MAX_AGE = 30;
+
+export interface FiveSeatQuotaBlockStatus {
+  startOrder: number;
+  endOrder: number;
+  filledCount: number;
+  totalSlots: number;
+  isBlockFull: boolean;
+  femaleCount: number;
+  youthCount: number;
+  hasFemale: boolean;
+  hasYouth: boolean;
+  compliant: boolean;
 }
 
 export interface SublistValidationResult {
@@ -38,10 +59,13 @@ export interface SublistValidationResult {
   loadedCount: number;
   requiredSeats: number;
   blockingErrors: string[];
+  ruleObservations: string[];
   ageObservations: string[];
   seccionalObservations: string[];
+  partyObservations: string[];
   warnings: string[];
   errors: string[];
+  quotaBlocks: FiveSeatQuotaBlockStatus[];
 }
 
 export interface CandidatureValidationSummary {
@@ -49,13 +73,16 @@ export interface CandidatureValidationSummary {
   canSave: boolean;
   isComplete: boolean;
   hasObservations: boolean;
+  derivedStatus: 'PENDIENTE' | 'INCOMPLETA' | 'OBSERVADA';
   totalLoaded: number;
   totalRequired: number;
   sublistResults: SublistValidationResult[];
   globalErrors: string[];
   blockingErrors: string[];
+  ruleObservations: string[];
   ageObservations: string[];
   seccionalObservations: string[];
+  partyObservations: string[];
   warnings: string[];
   autoObservationText: string;
 }
@@ -150,6 +177,19 @@ export function parseElectoralDate(value: string | undefined | null): Date | nul
     return null;
   }
 
+  // Compact 8-digit format: YYYYMMDD
+  const compactMatch = /^(\d{4})(\d{2})(\d{2})$/.exec(raw);
+  if (compactMatch) {
+    const year = Number(compactMatch[1]);
+    const month = Number(compactMatch[2]);
+    const day = Number(compactMatch[3]);
+    const d = new Date(year, month - 1, day);
+    if (d.getFullYear() === year && d.getMonth() === month - 1 && d.getDate() === day) {
+      return d;
+    }
+    return null;
+  }
+
   return null;
 }
 
@@ -162,24 +202,117 @@ export function calculateCompletedYears(fromDate: Date, refDate: Date = new Date
   return years;
 }
 
+export function isFemaleSexo(sexo: string | undefined | null): boolean {
+  const norm = normalizeElectoralText(sexo);
+  return norm === 'f' || norm === 'femenino' || norm === 'femenina' || norm === 'mujer';
+}
+
+export function isAnrAffiliated(nPartido: string | undefined | null): boolean {
+  const norm = normalizeElectoralText(nPartido).replace(/\./g, '');
+  return /\banr\b/.test(norm);
+}
+
+export function sublistRequiresFiveSeatQuota(
+  requiredSeats: number,
+  moduleType?: CandidatureModuleType,
+  sublistKey?: string
+): boolean {
+  if (requiredSeats <= 5) return false;
+  if (moduleType === 'NACIONAL_SENADORES') return false;
+  if (sublistKey && normalizeElectoralText(sublistKey).startsWith('senadores')) {
+    return false;
+  }
+  return true;
+}
+
+export function evaluateFiveSeatQuotaBlocks(
+  sublist: Pick<CandidatureSublist, 'key' | 'requiredSeats' | 'candidates'>,
+  padronMap?: Map<string, PadronRecord>,
+  moduleType?: CandidatureModuleType,
+  refDate: Date = new Date()
+): FiveSeatQuotaBlockStatus[] {
+  if (!sublistRequiresFiveSeatQuota(sublist.requiredSeats, moduleType, sublist.key)) {
+    return [];
+  }
+
+  const byOrder = new Map<number, CandidateEntry>();
+  for (const cand of sublist.candidates) {
+    if (cand.orden >= 1 && cand.orden <= sublist.requiredSeats && !byOrder.has(cand.orden)) {
+      byOrder.set(cand.orden, cand);
+    }
+  }
+
+  const blocks: FiveSeatQuotaBlockStatus[] = [];
+  for (let start = 1; start + 4 <= sublist.requiredSeats; start += 5) {
+    const end = start + 4;
+    let filledCount = 0;
+    let femaleCount = 0;
+    let youthCount = 0;
+
+    for (let pos = start; pos <= end; pos++) {
+      const cand = byOrder.get(pos);
+      if (!cand) continue;
+      filledCount++;
+
+      const padronEntry = padronMap?.get((cand.numero_ced || '').trim());
+      const sexo = padronEntry?.sexo || cand.sexo;
+      const fechaNaci = padronEntry?.fecha_naci || cand.fecha_naci;
+
+      if (isFemaleSexo(sexo)) {
+        femaleCount++;
+      }
+      const birthDate = parseElectoralDate(fechaNaci);
+      const ageYears = birthDate ? calculateCompletedYears(birthDate, refDate) : null;
+      if (ageYears !== null && ageYears <= QUOTA_YOUTH_MAX_AGE) {
+        youthCount++;
+      }
+    }
+
+    const hasFemale = femaleCount >= 1;
+    const hasYouth = youthCount >= 1;
+    blocks.push({
+      startOrder: start,
+      endOrder: end,
+      filledCount,
+      totalSlots: 5,
+      isBlockFull: filledCount === 5,
+      femaleCount,
+      youthCount,
+      hasFemale,
+      hasYouth,
+      compliant: hasFemale && hasYouth,
+    });
+  }
+
+  return blocks;
+}
+
 export function getSublistEligibilityRules(
   moduleType?: CandidatureModuleType,
-  sublist?: Pick<CandidatureSublist, 'departamento' | 'seccional'>,
+  sublist?: Partial<Pick<CandidatureSublist, 'departamento' | 'seccional' | 'requiredSeats' | 'key'>>,
   fallbackDepartamento?: string,
   fallbackSeccional?: string
 ): SublistEligibilityRules {
+  const quotaNote = sublistRequiresFiveSeatQuota(
+    sublist?.requiredSeats ?? 0,
+    moduleType,
+    sublist?.key
+  )
+    ? ` · Cada 5 lugares: mín. 1 mujer (sexo F) y 1 <= ${QUOTA_YOUTH_MAX_AGE} años`
+    : '';
+
   if (moduleType === 'NACIONAL_PRESIDENCIA') {
     return {
       minAge: 35,
       minAffiliationYears: 1,
-      ruleSummary: 'Requisitos constitucionales: Edad >= 35 años · Afiliación >= 1 año',
+      ruleSummary: 'Requisitos constitucionales: Edad >= 35 años · n_partido = ANR · Afiliación >= 1 año',
     };
   }
   if (moduleType === 'NACIONAL_SENADORES') {
     return {
       minAge: 35,
       minAffiliationYears: 1,
-      ruleSummary: 'Requisitos constitucionales: Edad >= 35 años · Afiliación >= 1 año',
+      ruleSummary: 'Requisitos constitucionales: Edad >= 35 años · n_partido = ANR · Afiliación >= 1 año',
     };
   }
   if (moduleType === 'NACIONAL_DIPUTADOS' || moduleType === 'NACIONAL_GOBERNACION') {
@@ -191,9 +324,11 @@ export function getSublistEligibilityRules(
       minAffiliationYears: 1,
       requiredDepartamento: dept || undefined,
       requiredDeptCode: deptCode,
-      ruleSummary: dept
-        ? `Requisitos: Pertenecer a ${dept}${codeText} · Edad >= 25 años · Afiliación >= 1 año`
-        : 'Requisitos: Pertenecer al Departamento · Edad >= 25 años · Afiliación >= 1 año',
+      ruleSummary: `${
+        dept
+          ? `Requisitos: Pertenecer a ${dept}${codeText} · Edad >= 25 años · n_partido = ANR · Afiliación >= 1 año`
+          : 'Requisitos: Pertenecer al Departamento · Edad >= 25 años · n_partido = ANR · Afiliación >= 1 año'
+      }${quotaNote}`,
     };
   }
   if (moduleType === 'SECCIONAL_ANR') {
@@ -208,10 +343,17 @@ export function getSublistEligibilityRules(
       requiredSeccionalCode: secCode,
       seccionalDepartamento: dept || undefined,
       seccionalDeptCode: deptCode,
-      ruleSummary: `Requisitos Seccional ANR: Antigüedad de afiliación >= 1 año · Pertenecer a ${secDesc}${dept ? ` (${dept})` : ''} (si figura en otra, pasa a Observación indicando su Seccional)`,
+      ruleSummary: `Requisitos Seccional ANR: n_partido = ANR · Antigüedad de afiliación >= 1 año · Pertenecer a ${secDesc}${dept ? ` (${dept})` : ''} (si incumple seccional/partido, pasa a Observación)${quotaNote}`,
     };
   }
-  return {};
+  if (quotaNote) {
+    return {
+      ruleSummary: `Conformación de lista · n_partido = ANR${quotaNote}`,
+    };
+  }
+  return {
+    ruleSummary: 'Requisito obligatorio: n_partido = ANR (sino pasa a Observación)',
+  };
 }
 
 function matchesDepartment(
@@ -251,6 +393,7 @@ export function validateCandidateEligibility(
     codigo_sec?: string;
     fecha_naci: string;
     fecha_afil: string;
+    n_partido?: string;
   },
   rules: SublistEligibilityRules,
   refDate: Date = new Date()
@@ -258,10 +401,22 @@ export function validateCandidateEligibility(
   const blockingErrors: string[] = [];
   const ageErrors: string[] = [];
   const seccionalErrors: string[] = [];
+  const partyErrors: string[] = [];
+  const deptErrors: string[] = [];
+  const affiliationErrors: string[] = [];
   const birthDate = parseElectoralDate(candidate.fecha_naci);
   const afilDate = parseElectoralDate(candidate.fecha_afil);
   const ageYears = birthDate ? calculateCompletedYears(birthDate, refDate) : null;
   const affiliationYears = afilDate ? calculateCompletedYears(afilDate, refDate) : null;
+  const isAnr = isAnrAffiliated(candidate.n_partido);
+
+  if (!isAnr) {
+    partyErrors.push(
+      `Candidato no Afiliado a la ANR (C.I. ${candidate.numero_ced} · ${candidate.nombre} ${candidate.apellido}${
+        candidate.n_partido?.trim() ? ` · n_partido: ${candidate.n_partido.trim()}` : ''
+      }).`
+    );
+  }
 
   if (rules.requiredDepartamento) {
     const deptMatches = matchesDepartment(
@@ -276,8 +431,8 @@ export function validateCandidateEligibility(
           ? rules.requiredDeptCode
           : getDepartmentCode(rules.requiredDepartamento);
       const reqCodeNote = reqCode !== null ? ` (cod_dpto ${reqCode})` : '';
-      blockingErrors.push(
-        `C.I. ${candidate.numero_ced} (${candidate.nombre} ${candidate.apellido}) pertenece a ${candidate.desc_dep || 'Sin Dpto.'} (cod_dpto ${candidate.cod_dpto || '-'}), pero debe pertenecer a ${rules.requiredDepartamento}${reqCodeNote}.`
+      deptErrors.push(
+        `Observación de departamento: C.I. ${candidate.numero_ced} (${candidate.nombre} ${candidate.apellido}) pertenece a ${candidate.desc_dep || 'Sin Dpto.'} (cod_dpto ${candidate.cod_dpto || '-'}), no a ${rules.requiredDepartamento}${reqCodeNote}.`
       );
     }
   }
@@ -332,28 +487,41 @@ export function validateCandidateEligibility(
     }
   }
 
-  if (rules.minAffiliationYears !== undefined) {
+  if (rules.minAffiliationYears !== undefined && isAnr) {
     if (affiliationYears === null) {
-      blockingErrors.push(
-        `C.I. ${candidate.numero_ced} (${candidate.nombre} ${candidate.apellido}) posee fecha de afiliación inválida ("${candidate.fecha_afil}") para verificar antigüedad >= 1 año.`
+      affiliationErrors.push(
+        `Observación de afiliación: C.I. ${candidate.numero_ced} (${candidate.nombre} ${candidate.apellido}) posee fecha de afiliación inválida ("${candidate.fecha_afil || 'Sin registro'}") para verificar antigüedad >= 1 año.`
       );
     } else if (affiliationYears < rules.minAffiliationYears) {
-      blockingErrors.push(
-        `C.I. ${candidate.numero_ced} (${candidate.nombre} ${candidate.apellido}) no cumple la antigüedad de afiliación de al menos 1 año (fecha_afil: ${candidate.fecha_afil}).`
+      affiliationErrors.push(
+        `Observación de afiliación: C.I. ${candidate.numero_ced} (${candidate.nombre} ${candidate.apellido}) no cumple la antigüedad de afiliación de al menos 1 año (fecha_afil: ${candidate.fecha_afil}).`
       );
     }
   }
 
-  const errors = [...blockingErrors, ...ageErrors, ...seccionalErrors];
+  const errors = [
+    ...blockingErrors,
+    ...deptErrors,
+    ...affiliationErrors,
+    ...ageErrors,
+    ...seccionalErrors,
+    ...partyErrors,
+  ];
   return {
     valid: errors.length === 0,
-    blockingValid: blockingErrors.length === 0,
+    blockingValid: true,
     ageValid: ageErrors.length === 0,
     seccionalValid: seccionalErrors.length === 0,
+    partyValid: partyErrors.length === 0,
+    deptValid: deptErrors.length === 0,
+    affiliationValid: affiliationErrors.length === 0,
     errors,
     blockingErrors,
     ageErrors,
     seccionalErrors,
+    partyErrors,
+    deptErrors,
+    affiliationErrors,
     ageYears,
     affiliationYears,
   };
@@ -365,8 +533,10 @@ export function validateSublist(
   options?: { moduleType?: CandidatureModuleType; departamento?: string; seccional?: string }
 ): SublistValidationResult {
   const blockingErrors: string[] = [];
+  const ruleObservations: string[] = [];
   const ageObservations: string[] = [];
   const seccionalObservations: string[] = [];
+  const partyObservations: string[] = [];
   const warnings: string[] = [];
   const { candidates, requiredSeats, label } = sublist;
   const rules = getSublistEligibilityRules(
@@ -381,9 +551,9 @@ export function validateSublist(
       `Faltan ${requiredSeats - candidates.length} candidato(s) en "${label}" (${candidates.length}/${requiredSeats} escaños cargados).`
     );
   } else if (candidates.length > requiredSeats) {
-    blockingErrors.push(
-      `Excede los escaños asignados en "${label}" (${candidates.length}/${requiredSeats}).`
-    );
+    const msg = `Excede los escaños asignados en "${label}" (${candidates.length}/${requiredSeats}).`;
+    ruleObservations.push(msg);
+    warnings.push(msg);
   }
 
   const seenOrders = new Set<number>();
@@ -394,43 +564,64 @@ export function validateSublist(
     // 1. Validate PadronANR existence
     const padronEntry = padronMap.get(ced);
     if (!padronEntry) {
-      blockingErrors.push(
-        `La C.I. ${ced} (${cand.nombre} ${cand.apellido}) no figura en la base de datos PadronANR.`
-      );
+      const msg = `La C.I. ${ced} (${cand.nombre} ${cand.apellido}) no figura en la base de datos PadronANR.`;
+      ruleObservations.push(msg);
+      warnings.push(msg);
     }
 
-    // 2. Validate electoral eligibility rules (dept/affiliation blocking, age & seccional -> automatic observation)
-    const sourceRecord = padronEntry || cand;
+    // 2. Validate all electoral eligibility rules -> automatic non-blocking observations
+    const sourceRecord = padronEntry
+      ? {
+          ...cand,
+          ...padronEntry,
+          n_partido: padronEntry.n_partido || cand.n_partido,
+          sexo: padronEntry.sexo || cand.sexo,
+          fecha_naci: padronEntry.fecha_naci || cand.fecha_naci,
+          fecha_afil: padronEntry.fecha_afil || cand.fecha_afil,
+        }
+      : cand;
     const eligibility = validateCandidateEligibility(sourceRecord, rules);
-    if (eligibility.blockingErrors.length > 0) {
-      blockingErrors.push(...eligibility.blockingErrors);
+    if (eligibility.deptErrors.length > 0) {
+      ruleObservations.push(...eligibility.deptErrors);
+      warnings.push(...eligibility.deptErrors);
+    }
+    if (eligibility.affiliationErrors.length > 0) {
+      ruleObservations.push(...eligibility.affiliationErrors);
+      warnings.push(...eligibility.affiliationErrors);
     }
     if (eligibility.ageErrors.length > 0) {
       ageObservations.push(...eligibility.ageErrors);
+      ruleObservations.push(...eligibility.ageErrors);
       warnings.push(...eligibility.ageErrors);
     }
     if (eligibility.seccionalErrors.length > 0) {
       seccionalObservations.push(...eligibility.seccionalErrors);
+      ruleObservations.push(...eligibility.seccionalErrors);
       warnings.push(...eligibility.seccionalErrors);
+    }
+    if (eligibility.partyErrors.length > 0) {
+      partyObservations.push(...eligibility.partyErrors);
+      ruleObservations.push(...eligibility.partyErrors);
+      warnings.push(...eligibility.partyErrors);
     }
 
     // 3. Validate unique cedula within same sublist
     if (seenCedulas.has(ced)) {
-      blockingErrors.push(
-        `C.I. duplicada (${ced}) dentro de la lista "${label}".`
-      );
+      const msg = `C.I. duplicada (${ced}) dentro de la lista "${label}".`;
+      ruleObservations.push(msg);
+      warnings.push(msg);
     }
     seenCedulas.add(ced);
 
     // 4. Validate order number
     if (!Number.isInteger(cand.orden) || cand.orden < 1 || cand.orden > requiredSeats) {
-      blockingErrors.push(
-        `Número de orden inválido (${cand.orden}) para C.I. ${ced} en "${label}". Debe estar entre 1 y ${requiredSeats}.`
-      );
+      const msg = `Número de orden inválido (${cand.orden}) para C.I. ${ced} en "${label}". Debe estar entre 1 y ${requiredSeats}.`;
+      ruleObservations.push(msg);
+      warnings.push(msg);
     } else if (seenOrders.has(cand.orden)) {
-      blockingErrors.push(
-        `El número de orden #${cand.orden} está repetido en "${label}". Cada candidato debe tener un orden único.`
-      );
+      const msg = `El número de orden #${cand.orden} está repetido en "${label}". Cada candidato debe tener un orden único.`;
+      ruleObservations.push(msg);
+      warnings.push(msg);
     }
     seenOrders.add(cand.orden);
   }
@@ -439,26 +630,51 @@ export function validateSublist(
   if (candidates.length === requiredSeats) {
     for (let pos = 1; pos <= requiredSeats; pos++) {
       if (!seenOrders.has(pos)) {
-        blockingErrors.push(`Falta asignar el número de orden #${pos} en "${label}".`);
+        const msg = `Falta asignar el número de orden #${pos} en "${label}".`;
+        ruleObservations.push(msg);
+        warnings.push(msg);
       }
     }
   }
 
-  const isComplete = candidates.length === requiredSeats && blockingErrors.length === 0;
+  const quotaBlocks = evaluateFiveSeatQuotaBlocks(
+    sublist,
+    padronMap,
+    options?.moduleType
+  );
+  for (const block of quotaBlocks) {
+    if (block.isBlockFull) {
+      if (!block.hasFemale) {
+        const msg = `Cuota de género en "${label}" (tramo #${block.startOrder} al #${block.endOrder}): debe incluir al menos 1 candidata mujer (sexo F) cada 5 lugares.`;
+        ruleObservations.push(msg);
+        warnings.push(msg);
+      }
+      if (!block.hasYouth) {
+        const msg = `Cuota juvenil en "${label}" (tramo #${block.startOrder} al #${block.endOrder}): debe incluir al menos 1 candidato/a con edad igual o menor a ${QUOTA_YOUTH_MAX_AGE} años cada 5 lugares.`;
+        ruleObservations.push(msg);
+        warnings.push(msg);
+      }
+    }
+  }
+
+  const isComplete = candidates.length === requiredSeats;
   const errors = [...blockingErrors, ...warnings];
 
   return {
     key: sublist.key,
     label,
-    valid: blockingErrors.length === 0 && warnings.length === 0,
+    valid: isComplete && ruleObservations.length === 0 && warnings.length === 0,
     isComplete,
     loadedCount: candidates.length,
     requiredSeats,
     blockingErrors,
+    ruleObservations,
     ageObservations,
     seccionalObservations,
+    partyObservations,
     warnings,
     errors,
+    quotaBlocks,
   };
 }
 
@@ -474,6 +690,7 @@ export function validateGroupedCandidature(
   }
 ): CandidatureValidationSummary {
   const globalErrors: string[] = [];
+  const globalRuleObservations: string[] = [];
 
   if (!metadata.listNumber.trim()) {
     globalErrors.push('Debe seleccionar la Lista (A, B, C o D).');
@@ -487,15 +704,15 @@ export function validateGroupedCandidature(
     })
   );
 
-  // Cross-sublist check: prevent same person being in two incompatible sublists of same package
+  // Cross-sublist check: flag same person appearing in two sublists as automatic observation
   const cedulaToCargoMap = new Map<string, string>();
   for (const sub of sublists) {
     for (const cand of sub.candidates) {
       const ced = (cand.numero_ced || '').trim();
       const existingSub = cedulaToCargoMap.get(ced);
       if (existingSub && existingSub !== sub.label) {
-        globalErrors.push(
-          `El candidato C.I. ${ced} (${cand.nombre} ${cand.apellido}) no puede figurar simultáneamente en "${existingSub}" y "${sub.label}".`
+        globalRuleObservations.push(
+          `El candidato C.I. ${ced} (${cand.nombre} ${cand.apellido}) figura simultáneamente en "${existingSub}" y "${sub.label}".`
         );
       } else {
         cedulaToCargoMap.set(ced, sub.label);
@@ -505,43 +722,42 @@ export function validateGroupedCandidature(
 
   const totalLoaded = sublistResults.reduce((acc, r) => acc + r.loadedCount, 0);
   const totalRequired = sublistResults.reduce((acc, r) => acc + r.requiredSeats, 0);
-  const blockingErrors = [
-    ...globalErrors,
-    ...sublistResults.flatMap((r) => r.blockingErrors),
+  const blockingErrors = [...globalErrors];
+  const ruleObservations = [
+    ...globalRuleObservations,
+    ...sublistResults.flatMap((r) => r.ruleObservations),
   ];
   const ageObservations = sublistResults.flatMap((r) => r.ageObservations);
   const seccionalObservations = sublistResults.flatMap((r) => r.seccionalObservations);
-  const warnings = sublistResults.flatMap((r) => r.warnings);
+  const partyObservations = sublistResults.flatMap((r) => r.partyObservations);
+  const warnings = [...globalRuleObservations, ...sublistResults.flatMap((r) => r.warnings)];
   const isComplete =
     totalRequired > 0 &&
     totalLoaded === totalRequired &&
     sublistResults.every((r) => r.loadedCount === r.requiredSeats);
-  const hasObservations =
-    !isComplete || ageObservations.length > 0 || seccionalObservations.length > 0;
+  const hasObservations = ruleObservations.length > 0;
+  const derivedStatus: 'PENDIENTE' | 'INCOMPLETA' | 'OBSERVADA' = !isComplete
+    ? 'INCOMPLETA'
+    : hasObservations
+      ? 'OBSERVADA'
+      : 'PENDIENTE';
 
   const missingDetails = sublistResults
     .filter((r) => r.loadedCount < r.requiredSeats)
     .map((r) => `${r.label} (${r.loadedCount}/${r.requiredSeats})`)
     .join('; ');
   const obsParts: string[] = [];
-  if (ageObservations.length > 0) {
-    obsParts.push(ageObservations.join(' '));
-  }
-  if (seccionalObservations.length > 0) {
-    obsParts.push(seccionalObservations.join(' '));
-  }
   if (!isComplete) {
     obsParts.push(
       `Candidatura incompleta (${totalLoaded}/${totalRequired} escaños). Pendientes: ${missingDetails}.`
     );
   }
+  if (ruleObservations.length > 0) {
+    obsParts.push(ruleObservations.join(' '));
+  }
   const autoObservationText = obsParts.join(' | ').slice(0, 500);
 
-  const valid =
-    blockingErrors.length === 0 &&
-    isComplete &&
-    ageObservations.length === 0 &&
-    seccionalObservations.length === 0;
+  const valid = blockingErrors.length === 0 && isComplete && !hasObservations;
   const canSave = blockingErrors.length === 0 && totalLoaded >= 1;
 
   return {
@@ -549,13 +765,16 @@ export function validateGroupedCandidature(
     canSave,
     isComplete,
     hasObservations,
+    derivedStatus,
     totalLoaded,
     totalRequired,
     sublistResults,
     globalErrors,
     blockingErrors,
+    ruleObservations,
     ageObservations,
     seccionalObservations,
+    partyObservations,
     warnings,
     autoObservationText,
   };
@@ -572,6 +791,7 @@ export interface OrderedCandidatureSlot {
   ageYears: number | null;
   hasAgeObservation: boolean;
   hasSeccionalObservation: boolean;
+  hasPartyObservation: boolean;
 }
 
 export function getCandidateObservationText(
@@ -583,10 +803,33 @@ export function getCandidateObservationText(
   ageYears: number | null;
   hasAgeObservation: boolean;
   hasSeccionalObservation: boolean;
+  hasPartyObservation: boolean;
 } {
-  const src = padronRecord || cand;
+  const src = padronRecord
+    ? {
+        ...cand,
+        ...padronRecord,
+        n_partido: padronRecord.n_partido || cand.n_partido,
+        sexo: padronRecord.sexo || cand.sexo,
+        fecha_naci: padronRecord.fecha_naci || cand.fecha_naci,
+        fecha_afil: padronRecord.fecha_afil || cand.fecha_afil,
+      }
+    : cand;
   const elig = validateCandidateEligibility(src, rules);
   const parts: string[] = [];
+  if (elig.partyErrors.length > 0) {
+    parts.push('Candidato no Afiliado a la ANR');
+  }
+  if (elig.deptErrors.length > 0) {
+    parts.push(`Dpto. distinto (${src.desc_dep || 's/d'})`);
+  }
+  if (elig.affiliationErrors.length > 0) {
+    parts.push(
+      elig.affiliationYears !== null
+        ? `Afiliación ${elig.affiliationYears} año(s) (< 1 año)`
+        : `fecha_afil inválida (${src.fecha_afil || 's/d'})`
+    );
+  }
   if (elig.ageErrors.length > 0) {
     parts.push(
       elig.ageYears !== null
@@ -611,6 +854,7 @@ export function getCandidateObservationText(
     ageYears: elig.ageYears,
     hasAgeObservation: !elig.ageValid,
     hasSeccionalObservation: !elig.seccionalValid,
+    hasPartyObservation: !elig.partyValid || !elig.deptValid || !elig.affiliationValid,
   };
 }
 
@@ -656,6 +900,7 @@ export function buildOrderedSublistSlots(
         ageYears: null,
         hasAgeObservation: false,
         hasSeccionalObservation: false,
+        hasPartyObservation: false,
       });
     } else {
       const padronRec = options?.padronMap?.get(cand.numero_ced);
@@ -671,6 +916,7 @@ export function buildOrderedSublistSlots(
         ageYears: obs.ageYears,
         hasAgeObservation: obs.hasAgeObservation,
         hasSeccionalObservation: obs.hasSeccionalObservation,
+        hasPartyObservation: obs.hasPartyObservation,
       });
     }
   }
@@ -689,6 +935,7 @@ export function buildOrderedSublistSlots(
       ageYears: obs.ageYears,
       hasAgeObservation: obs.hasAgeObservation,
       hasSeccionalObservation: obs.hasSeccionalObservation,
+      hasPartyObservation: obs.hasPartyObservation,
     });
   }
 

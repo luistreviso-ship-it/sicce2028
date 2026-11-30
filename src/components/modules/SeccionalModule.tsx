@@ -274,8 +274,12 @@ export const SeccionalModule: React.FC<SeccionalModuleProps> = ({
         departamento: activeSeccional.departamento,
         seccional: secDisplayName.slice(0, 80),
         sublists,
+        totalCandidates: validation.totalLoaded,
+        requiredCandidates: validation.totalRequired,
+        isComplete: validation.isComplete,
+        hasObservations: validation.hasObservations,
+        observationNote: observationNote || validation.autoObservationText,
         changeNote,
-        observationNote,
         actor: currentUser,
         staffUids,
       });
@@ -286,9 +290,11 @@ export const SeccionalModule: React.FC<SeccionalModuleProps> = ({
       };
       setSavedReceipt(delivered.isComplete ? delivered : null);
       setSaveSuccess(
-        saved.reviewStatus === 'OBSERVADA'
-          ? `Candidatura "${saved.title}" grabada en estado OBSERVADA (v${saved.versionNumber}) con ${saved.totalCandidates}/${saved.requiredCandidates} escaños: ${saved.reviewComment}`
-          : `Cuerpo completo de "${saved.title}" registrado (v${saved.versionNumber}) con los ${saved.totalCandidates} escaños obligatorios.`
+        saved.reviewStatus === 'INCOMPLETA'
+          ? `Candidatura "${saved.title}" grabada en estado INCOMPLETA (v${saved.versionNumber}) con ${saved.totalCandidates}/${saved.requiredCandidates} escaños: ${saved.reviewComment}`
+          : saved.reviewStatus === 'OBSERVADA'
+            ? `Candidatura "${saved.title}" grabada en estado OBSERVADA (v${saved.versionNumber}) con ${saved.totalCandidates}/${saved.requiredCandidates} escaños: ${saved.reviewComment}`
+            : `Cuerpo completo de "${saved.title}" registrado (v${saved.versionNumber}) con los ${saved.totalCandidates} escaños obligatorios.`
       );
       if (editingCandidature) onClearEditing();
       onSaved(saved);
@@ -315,10 +321,11 @@ export const SeccionalModule: React.FC<SeccionalModuleProps> = ({
     totalCandidates: validation.totalLoaded,
     requiredCandidates: validation.totalRequired,
     isComplete: validation.isComplete,
-    reviewStatus: validation.hasObservations ? 'OBSERVADA' : 'PENDIENTE',
-    reviewComment: validation.hasObservations
-      ? observationNote || validation.autoObservationText
-      : observationNote,
+    reviewStatus: validation.derivedStatus,
+    reviewComment:
+      !validation.isComplete || validation.hasObservations
+        ? observationNote || validation.autoObservationText
+        : observationNote,
     reviewedByUid: editingCandidature?.reviewedByUid || '',
     versionNumber: editingCandidature ? editingCandidature.versionNumber + 1 : 1,
     createdByUid: currentUser.uid,

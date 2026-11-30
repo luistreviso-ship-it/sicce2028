@@ -272,8 +272,12 @@ export const NationalModule: React.FC<NationalModuleProps> = ({
         departamento: moduleMeta.departamento,
         seccional: '',
         sublists,
+        totalCandidates: validation.totalLoaded,
+        requiredCandidates: validation.totalRequired,
+        isComplete: validation.isComplete,
+        hasObservations: validation.hasObservations,
+        observationNote: observationNote || validation.autoObservationText,
         changeNote,
-        observationNote,
         actor: currentUser,
         staffUids,
       });
@@ -284,9 +288,11 @@ export const NationalModule: React.FC<NationalModuleProps> = ({
       };
       setSavedReceipt(delivered.isComplete ? delivered : null);
       setSaveSuccess(
-        saved.reviewStatus === 'OBSERVADA'
-          ? `Candidatura "${saved.title}" grabada en estado OBSERVADA (v${saved.versionNumber}) con ${saved.totalCandidates}/${saved.requiredCandidates} escaños: ${saved.reviewComment}`
-          : `Candidatura "${saved.title}" guardada correctamente (Versión v${saved.versionNumber}).`
+        saved.reviewStatus === 'INCOMPLETA'
+          ? `Candidatura "${saved.title}" grabada en estado INCOMPLETA (v${saved.versionNumber}) con ${saved.totalCandidates}/${saved.requiredCandidates} escaños: ${saved.reviewComment}`
+          : saved.reviewStatus === 'OBSERVADA'
+            ? `Candidatura "${saved.title}" grabada en estado OBSERVADA (v${saved.versionNumber}) con ${saved.totalCandidates}/${saved.requiredCandidates} escaños: ${saved.reviewComment}`
+            : `Candidatura "${saved.title}" guardada correctamente (Versión v${saved.versionNumber}).`
       );
       if (editingCandidature) onClearEditing();
       onSaved(saved);
@@ -313,10 +319,11 @@ export const NationalModule: React.FC<NationalModuleProps> = ({
     totalCandidates: validation.totalLoaded,
     requiredCandidates: validation.totalRequired,
     isComplete: validation.isComplete,
-    reviewStatus: validation.hasObservations ? 'OBSERVADA' : 'PENDIENTE',
-    reviewComment: validation.hasObservations
-      ? observationNote || validation.autoObservationText
-      : observationNote,
+    reviewStatus: validation.derivedStatus,
+    reviewComment:
+      !validation.isComplete || validation.hasObservations
+        ? observationNote || validation.autoObservationText
+        : observationNote,
     reviewedByUid: editingCandidature?.reviewedByUid || '',
     versionNumber: editingCandidature ? editingCandidature.versionNumber + 1 : 1,
     createdByUid: currentUser.uid,

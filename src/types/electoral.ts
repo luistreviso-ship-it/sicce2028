@@ -88,6 +88,8 @@ export interface PadronRecord {
   nombre: string;
   fecha_naci: string;
   fecha_afil: string;
+  n_partido?: string;
+  sexo?: string;
   createdByUid?: string;
   createdAt?: unknown;
 }
@@ -100,7 +102,7 @@ export type CandidatureModuleType =
   | 'ANR_NACIONAL_REGIONAL'
   | 'SECCIONAL_ANR';
 
-export type ReviewStatus = 'PENDIENTE' | 'APROBADA' | 'OBSERVADA';
+export type ReviewStatus = 'PENDIENTE' | 'INCOMPLETA' | 'OBSERVADA' | 'APROBADA';
 
 export interface CandidateEntry {
   orden: number;
@@ -115,6 +117,8 @@ export interface CandidateEntry {
   codigo_sec: string;
   fecha_naci: string;
   fecha_afil: string;
+  n_partido?: string;
+  sexo?: string;
   cargoLabel?: string;
   observacion?: string;
 }
@@ -240,6 +244,7 @@ export interface SystemDirectory {
 
 export type AppRoute =
   | 'dashboard'
+  | 'candidaturas'
   | 'nacional'
   | 'anr'
   | 'seccionales'

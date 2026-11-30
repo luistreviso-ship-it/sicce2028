@@ -62,7 +62,8 @@ export const CandidatureSummaryBar: React.FC<CandidatureSummaryBarProps> = ({
   savedReceiptCandidature,
   onOpenReceipt,
 }) => {
-  const isObservedSave = validation.canSave && validation.hasObservations;
+  const isIncompleteSave = validation.canSave && !validation.isComplete;
+  const isObservedSave = validation.canSave && validation.isComplete && validation.hasObservations;
 
   return (
     <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-5">
@@ -103,15 +104,18 @@ export const CandidatureSummaryBar: React.FC<CandidatureSummaryBarProps> = ({
                 <CheckCircle2 className="w-4 h-4 shrink-0" />
                 Completa
               </span>
-            ) : isObservedSave ? (
+            ) : isIncompleteSave ? (
               <span className="inline-flex items-center gap-1 font-semibold text-red-700 text-sm mt-0.5">
+                <AlertOctagon className="w-4 h-4 shrink-0" />
+                Incompleta
+              </span>
+            ) : isObservedSave ? (
+              <span className="inline-flex items-center gap-1 font-semibold text-amber-700 text-sm mt-0.5">
                 <AlertTriangle className="w-4 h-4 shrink-0" />
-                {!validation.isComplete
-                  ? 'Incompleta (En Observación)'
-                  : 'En Observación Automática'}
+                Observada (Automática)
               </span>
             ) : (
-              <span className="inline-flex items-center gap-1 font-semibold text-red-700 text-sm mt-0.5">
+              <span className="inline-flex items-center gap-1 font-semibold text-slate-600 text-sm mt-0.5">
                 <AlertOctagon className="w-4 h-4 shrink-0" />
                 Pendiente de Carga
               </span>
@@ -213,36 +217,56 @@ export const CandidatureSummaryBar: React.FC<CandidatureSummaryBarProps> = ({
         </div>
       )}
 
-      {/* Automatic Observation Warning (Age Minimum, Seccional and/or Incomplete Seats) */}
-      {validation.hasObservations && validation.warnings.length > 0 && (
-        <div className="bg-red-50 border border-red-200 rounded-lg p-4 space-y-3">
+      {/* Non-blocking Observations / Incomplete Status Notice (Yellow for Observada, Red for Incompleta) */}
+      {(validation.hasObservations || !validation.isComplete) && validation.totalLoaded > 0 && (
+        <div
+          className={`rounded-lg p-4 space-y-3 border ${
+            !validation.isComplete
+              ? 'bg-red-50 border-red-200'
+              : 'bg-amber-50 border-amber-300'
+          }`}
+        >
           <div className="flex items-start gap-2">
-            <AlertTriangle className="w-4 h-4 text-red-700 shrink-0 mt-0.5" />
-            <div className="text-xs text-red-900 space-y-1">
-              <p className="font-bold text-red-800">
-                {(validation.ageObservations.length > 0 ||
-                  validation.seccionalObservations.length > 0) &&
-                !validation.isComplete
-                  ? 'Candidatura en Observación automática (validaciones de padrón e incompleta):'
-                  : validation.seccionalObservations.length > 0
-                    ? 'Observación automática de Seccional ANR (candidato figura en otra seccional): se grabará en estado OBSERVADA.'
-                    : validation.ageObservations.length > 0
-                      ? 'Observación automática por edad mínima (fecha_naci en PadrónANR): se grabará en estado OBSERVADA.'
-                      : 'Candidatura incompleta: puede grabarse con estado OBSERVADA y detalle de faltantes.'}
+            {!validation.isComplete ? (
+              <AlertOctagon className="w-4 h-4 text-red-700 shrink-0 mt-0.5" />
+            ) : (
+              <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+            )}
+            <div
+              className={`text-xs space-y-1 ${
+                !validation.isComplete ? 'text-red-900' : 'text-amber-950'
+              }`}
+            >
+              <p className="font-bold">
+                {!validation.isComplete
+                  ? validation.hasObservations
+                    ? 'Candidatura INCOMPLETA y con observaciones de carga: se podrá grabar en estado INCOMPLETA.'
+                    : 'Candidatura INCOMPLETA (faltan nombres en los escaños): se podrá grabar en estado INCOMPLETA.'
+                  : 'Candidatura con errores/observaciones de validación: se grabará automáticamente en estado OBSERVADA.'}
               </p>
-              <ul className="list-disc list-inside text-red-700 space-y-0.5 max-h-32 overflow-y-auto">
-                {validation.warnings.slice(0, 8).map((w, i) => (
-                  <li key={i}>{w}</li>
-                ))}
-                {validation.warnings.length > 8 && (
-                  <li>... y {validation.warnings.length - 8} observación(es) adicional(es).</li>
-                )}
-              </ul>
+              {validation.warnings.length > 0 && (
+                <ul
+                  className={`list-disc list-inside space-y-0.5 max-h-36 overflow-y-auto ${
+                    !validation.isComplete ? 'text-red-800' : 'text-amber-900'
+                  }`}
+                >
+                  {validation.warnings.slice(0, 10).map((w, i) => (
+                    <li key={i}>{w}</li>
+                  ))}
+                  {validation.warnings.length > 10 && (
+                    <li>... y {validation.warnings.length - 10} detalle(s) adicional(es).</li>
+                  )}
+                </ul>
+              )}
             </div>
           </div>
 
           <div>
-            <label className="block text-xs font-bold text-red-800 mb-1">
+            <label
+              className={`block text-xs font-bold mb-1 ${
+                !validation.isComplete ? 'text-red-800' : 'text-amber-900'
+              }`}
+            >
               Observación de la Candidatura (se guardará en el dictamen):
             </label>
             <textarea
@@ -251,7 +275,11 @@ export const CandidatureSummaryBar: React.FC<CandidatureSummaryBarProps> = ({
               value={observationNote}
               onChange={(e) => onObservationNoteChange(e.target.value)}
               placeholder={validation.autoObservationText || 'Detalle de observaciones automáticas...'}
-              className="w-full px-3 py-2 bg-white border border-red-300 rounded-lg text-xs text-red-800 font-medium focus:outline-none focus:ring-2 focus:ring-red-500/20 disabled:bg-slate-50"
+              className={`w-full px-3 py-2 bg-white border rounded-lg text-xs font-medium focus:outline-none disabled:bg-slate-50 ${
+                !validation.isComplete
+                  ? 'border-red-300 text-red-800 focus:ring-2 focus:ring-red-500/20'
+                  : 'border-amber-300 text-amber-900 focus:ring-2 focus:ring-amber-500/20'
+              }`}
             />
           </div>
         </div>
@@ -325,26 +353,28 @@ export const CandidatureSummaryBar: React.FC<CandidatureSummaryBarProps> = ({
               type="button"
               disabled={!validation.canSave || saving}
               onClick={onSave}
-              className={`inline-flex items-center gap-2 px-5 py-2.5 text-white text-sm font-semibold rounded-lg disabled:opacity-45 disabled:cursor-not-allowed transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
-                isObservedSave
-                  ? 'bg-red-700 hover:bg-red-800'
-                  : 'bg-[#B91C1C] hover:bg-[#991B1B]'
+              className={`inline-flex items-center gap-2 px-5 py-2.5 text-sm font-semibold rounded-lg disabled:opacity-45 disabled:cursor-not-allowed transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                isIncompleteSave
+                  ? 'bg-red-700 hover:bg-red-800 text-white'
+                  : isObservedSave
+                    ? 'bg-amber-500 hover:bg-amber-600 text-slate-950'
+                    : 'bg-[#B91C1C] hover:bg-[#991B1B] text-white'
               }`}
             >
               <Save className="w-4 h-4 shrink-0" />
               {saving
                 ? 'Guardando en Base Electoral...'
-                : isObservedSave
-                  ? !validation.isComplete
+                : isIncompleteSave
+                  ? isEditing
+                    ? 'Guardar Actualización Incompleta'
+                    : 'Guardar Candidatura Incompleta'
+                  : isObservedSave
                     ? isEditing
-                      ? 'Guardar Actualización Incompleta (Observada)'
-                      : 'Guardar Incompleta (Con Observaciones)'
+                      ? 'Guardar Actualización como Observada'
+                      : 'Guardar como Observada'
                     : isEditing
-                      ? 'Guardar Actualización en Observación'
-                      : 'Guardar en Observación Automática'
-                  : isEditing
-                    ? 'Confirmar Actualización'
-                    : 'Confirmar y Guardar Candidatura'}
+                      ? 'Confirmar Actualización'
+                      : 'Confirmar y Guardar Candidatura'}
             </button>
           )}
         </div>

@@ -8,7 +8,11 @@ import {
   Zap,
   AlertCircle,
 } from 'lucide-react';
-import { lookupPadronByCedula } from '../services/firestoreService';
+import {
+  fetchEligiblePadronFromTurso,
+  lookupPadronBatch,
+  lookupPadronByCedula,
+} from '../services/firestoreService';
 import {
   CandidateEntry,
   CandidatureModuleType,
@@ -16,7 +20,13 @@ import {
   PadronRecord,
 } from '../types/electoral';
 import {
+  calculateCompletedYears,
+  evaluateFiveSeatQuotaBlocks,
   getSublistEligibilityRules,
+  isFemaleSexo,
+  parseElectoralDate,
+  QUOTA_YOUTH_MAX_AGE,
+  sublistRequiresFiveSeatQuota,
   validateCandidateEligibility,
 } from '../utils/validation';
 import { CandidateLookupInput } from './CandidateLookupInput';
@@ -51,6 +61,8 @@ function buildEntryFromPadron(
     codigo_sec: record.codigo_sec,
     fecha_naci: record.fecha_naci,
     fecha_afil: record.fecha_afil,
+    n_partido: record.n_partido,
+    sexo: record.sexo,
     cargoLabel: cargo,
   };
 }
@@ -89,6 +101,7 @@ export const PlurinominalListBuilder: React.FC<PlurinominalListBuilderProps> = (
   const [batchFeedback, setBatchFeedback] = useState<string | null>(null);
   const [batchError, setBatchError] = useState<string | null>(null);
   const [fillError, setFillError] = useState<string | null>(null);
+  const [fillingFromPadron, setFillingFromPadron] = useState(false);
   const [batchProcessing, setBatchProcessing] = useState(false);
 
   const usedOrders = new Set(sublist.candidates.map((c) => c.orden));
@@ -106,15 +119,8 @@ export const PlurinominalListBuilder: React.FC<PlurinominalListBuilderProps> = (
   };
 
   const handleAddCandidate = (record: PadronRecord, orden: number): string | null => {
-    const elig = validateCandidateEligibility(record, eligibilityRules);
-    if (!elig.blockingValid) {
-      return elig.blockingErrors.join(' ');
-    }
     if (sublist.candidates.some((c) => c.numero_ced === record.numero_ced)) {
       return `El ciudadano C.I. ${record.numero_ced} ya se encuentra cargado en esta lista.`;
-    }
-    if (excludedCedulas && excludedCedulas.has(record.numero_ced)) {
-      return `El ciudadano C.I. ${record.numero_ced} ya figura en otra sublista incompatible de este mismo paquete.`;
     }
     if (!isUnipersonal && sublist.candidates.length >= sublist.requiredSeats) {
       return `Ya se completaron los ${sublist.requiredSeats} escaños asignados para esta lista.`;
@@ -200,6 +206,16 @@ export const PlurinominalListBuilder: React.FC<PlurinominalListBuilderProps> = (
         return;
       }
 
+      const cedulasToFetch = assignments
+        .map((a) => a.cedula)
+        .filter((c) => !padronMap.has(c));
+      const fetchedBatch =
+        cedulasToFetch.length > 0 ? await lookupPadronBatch(cedulasToFetch) : [];
+      const localLookup = new Map<string, PadronRecord>(padronMap);
+      for (const r of fetchedBatch) {
+        if (r.numero_ced) localLookup.set(r.numero_ced, r);
+      }
+
       const existingCedulas = new Set(sublist.candidates.map((c) => c.numero_ced));
       const existingOrders = new Set(sublist.candidates.map((c) => c.orden));
       const newEntries: CandidateEntry[] = [];
@@ -211,25 +227,18 @@ export const PlurinominalListBuilder: React.FC<PlurinominalListBuilderProps> = (
           errors.push(`Escaño #${item.orden} ya ocupado.`);
           continue;
         }
-        const rec = await resolvePadronRecord(item.cedula);
+        const rec = localLookup.get(item.cedula) || (await resolvePadronRecord(item.cedula));
         if (!rec) {
           errors.push(`Escaño #${item.orden}: numero_ced ${item.cedula} no existe en PadronANR.`);
           continue;
         }
         const elig = validateCandidateEligibility(rec, eligibilityRules);
-        if (!elig.blockingValid) {
-          errors.push(`Escaño #${item.orden}: ${elig.blockingErrors.join(' ')}`);
-          continue;
-        }
-        if (!elig.ageValid || !elig.seccionalValid) {
+        const hasCrossSublistDup = Boolean(excludedCedulas && excludedCedulas.has(rec.numero_ced));
+        if (!elig.valid || hasCrossSublistDup) {
           autoObsCount++;
         }
         if (existingCedulas.has(rec.numero_ced)) {
           errors.push(`Escaño #${item.orden}: C.I. ${item.cedula} está duplicada en esta lista.`);
-          continue;
-        }
-        if (excludedCedulas && excludedCedulas.has(rec.numero_ced)) {
-          errors.push(`Escaño #${item.orden}: C.I. ${item.cedula} ya figura en otra sublista.`);
           continue;
         }
         existingCedulas.add(rec.numero_ced);
@@ -286,41 +295,147 @@ export const PlurinominalListBuilder: React.FC<PlurinominalListBuilderProps> = (
     });
   };
 
-  const handleFillRemainingFromPadron = () => {
+  const handleFillRemainingFromPadron = async () => {
     setFillError(null);
-    const currentSet = new Set(sublist.candidates.map((c) => c.numero_ced));
-    const currentOrders = new Set(sublist.candidates.map((c) => c.orden));
+    setFillingFromPadron(true);
+    try {
+      const currentSet = new Set(sublist.candidates.map((c) => c.numero_ced));
+      const currentOrders = new Set(sublist.candidates.map((c) => c.orden));
 
-    const missingOrders: number[] = [];
-    for (let i = 1; i <= sublist.requiredSeats; i++) {
-      if (!currentOrders.has(i)) missingOrders.push(i);
-    }
+      const missingOrders: number[] = [];
+      for (let i = 1; i <= sublist.requiredSeats; i++) {
+        if (!currentOrders.has(i)) missingOrders.push(i);
+      }
 
-    const eligible = padronCatalog.filter(
-      (r) =>
-        Boolean(r.numero_ced) &&
-        !currentSet.has(r.numero_ced) &&
-        !(excludedCedulas && excludedCedulas.has(r.numero_ced)) &&
-        validateCandidateEligibility(r, eligibilityRules).valid
-    );
+      const remoteRows = await fetchEligiblePadronFromTurso({
+        departamento:
+          eligibilityRules.requiredDepartamento || eligibilityRules.seccionalDepartamento,
+        seccional:
+          eligibilityRules.requiredSeccionalCode !== null &&
+          eligibilityRules.requiredSeccionalCode !== undefined
+            ? String(eligibilityRules.requiredSeccionalCode)
+            : undefined,
+        limit: 250,
+      });
 
-    if (eligible.length === 0) {
-      setFillError(
-        `No se encontraron afiliados disponibles en el PadronANR que cumplan los requisitos (${eligibilityRules.ruleSummary || 'generales'}).`
+      const mergedPoolMap = new Map<string, PadronRecord>();
+      for (const r of remoteRows) {
+        if (r.numero_ced) mergedPoolMap.set(r.numero_ced, r);
+      }
+      for (const r of padronCatalog) {
+        if (r.numero_ced && !mergedPoolMap.has(r.numero_ced)) {
+          mergedPoolMap.set(r.numero_ced, r);
+        }
+      }
+
+      const eligible = Array.from(mergedPoolMap.values()).filter(
+        (r) =>
+          Boolean(r.numero_ced) &&
+          !currentSet.has(r.numero_ced) &&
+          !(excludedCedulas && excludedCedulas.has(r.numero_ced)) &&
+          validateCandidateEligibility(r, eligibilityRules).valid
       );
-      return;
-    }
 
-    const added: CandidateEntry[] = [];
-    for (let idx = 0; idx < missingOrders.length && idx < eligible.length; idx++) {
-      const rec = eligible[idx];
-      added.push(buildEntryFromPadron(rec, missingOrders[idx], sublist.cargo));
-    }
+      if (eligible.length === 0) {
+        setFillError(
+          `No se encontraron afiliados disponibles en el PadronANR de Turso que cumplan los requisitos (${eligibilityRules.ruleSummary || 'generales'}).`
+        );
+        return;
+      }
 
-    onChange({
-      ...sublist,
-      candidates: [...sublist.candidates, ...added].sort((a, b) => a.orden - b.orden),
-    });
+      const availablePool = eligible.slice();
+      const added: CandidateEntry[] = [];
+      const requiresQuota = sublistRequiresFiveSeatQuota(
+        sublist.requiredSeats,
+        moduleType,
+        sublist.key
+      );
+
+      if (!requiresQuota) {
+        for (let idx = 0; idx < missingOrders.length && idx < availablePool.length; idx++) {
+          const rec = availablePool[idx];
+          added.push(buildEntryFromPadron(rec, missingOrders[idx], sublist.cargo));
+        }
+      } else {
+        const candidateAge = (r: PadronRecord): number | null => {
+          const bd = parseElectoralDate(r.fecha_naci);
+          return bd ? calculateCompletedYears(bd) : null;
+        };
+        const takeMatching = (pred: (r: PadronRecord) => boolean): PadronRecord | null => {
+          const idx = availablePool.findIndex(pred);
+          if (idx === -1) return null;
+          return availablePool.splice(idx, 1)[0];
+        };
+
+        const existingByOrder = new Map<number, CandidateEntry>();
+        sublist.candidates.forEach((c) => existingByOrder.set(c.orden, c));
+
+        for (let start = 1; start <= sublist.requiredSeats; start += 5) {
+          const end = Math.min(start + 4, sublist.requiredSeats);
+          const isCompleteFiveBlock = end - start + 1 === 5;
+          let hasFemale = false;
+          let hasYouth = false;
+          const emptyInBlock: number[] = [];
+
+          for (let pos = start; pos <= end; pos++) {
+            const ex = existingByOrder.get(pos);
+            if (ex) {
+              const src = padronMap.get(ex.numero_ced) || ex;
+              if (isFemaleSexo(src.sexo)) hasFemale = true;
+              const age = candidateAge(src as PadronRecord);
+              if (age !== null && age <= QUOTA_YOUTH_MAX_AGE) hasYouth = true;
+            } else {
+              emptyInBlock.push(pos);
+            }
+          }
+
+          for (const pos of emptyInBlock) {
+            if (availablePool.length === 0) break;
+            let chosen: PadronRecord | null = null;
+            if (isCompleteFiveBlock && !hasFemale && !hasYouth) {
+              chosen =
+                takeMatching((r) => {
+                  const age = candidateAge(r);
+                  return isFemaleSexo(r.sexo) && age !== null && age <= QUOTA_YOUTH_MAX_AGE;
+                }) ||
+                takeMatching((r) => isFemaleSexo(r.sexo)) ||
+                takeMatching((r) => {
+                  const age = candidateAge(r);
+                  return age !== null && age <= QUOTA_YOUTH_MAX_AGE;
+                });
+            } else if (isCompleteFiveBlock && !hasFemale) {
+              chosen = takeMatching((r) => isFemaleSexo(r.sexo));
+            } else if (isCompleteFiveBlock && !hasYouth) {
+              chosen = takeMatching((r) => {
+                const age = candidateAge(r);
+                return age !== null && age <= QUOTA_YOUTH_MAX_AGE;
+              });
+            }
+            if (!chosen) {
+              chosen = availablePool.shift() || null;
+            }
+            if (!chosen) break;
+            if (isFemaleSexo(chosen.sexo)) hasFemale = true;
+            const chosenAge = candidateAge(chosen);
+            if (chosenAge !== null && chosenAge <= QUOTA_YOUTH_MAX_AGE) hasYouth = true;
+            added.push(buildEntryFromPadron(chosen, pos, sublist.cargo));
+          }
+        }
+      }
+
+      onChange({
+        ...sublist,
+        candidates: [...sublist.candidates, ...added].sort((a, b) => a.orden - b.orden),
+      });
+    } catch (err) {
+      setFillError(
+        err instanceof Error
+          ? err.message
+          : 'Error al consultar afiliados disponibles en Turso.'
+      );
+    } finally {
+      setFillingFromPadron(false);
+    }
   };
 
   const orderCounts = new Map<number, number>();
@@ -347,8 +462,12 @@ export const PlurinominalListBuilder: React.FC<PlurinominalListBuilderProps> = (
   const autoObservedCount = sublist.candidates.filter((c) => {
     const src = padronMap.get(c.numero_ced) || c;
     const el = validateCandidateEligibility(src, eligibilityRules);
-    return !el.ageValid || !el.seccionalValid;
+    return !el.valid || Boolean(excludedCedulas && excludedCedulas.has(c.numero_ced));
   }).length;
+  const quotaBlocks = evaluateFiveSeatQuotaBlocks(sublist, padronMap, moduleType);
+  const quotaViolationCount = quotaBlocks.filter(
+    (b) => b.isBlockFull && !b.compliant
+  ).length;
 
   return (
     <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
@@ -398,20 +517,67 @@ export const PlurinominalListBuilder: React.FC<PlurinominalListBuilderProps> = (
                 Lista Completa
               </span>
             ) : (
-              <span className="text-amber-700 inline-flex items-center gap-1">
+              <span className="text-red-700 inline-flex items-center gap-1">
                 <AlertTriangle className="w-4 h-4 shrink-0" />
-                {hasOrderDuplicates ? 'Orden Duplicado' : `Faltan ${availableSeats}`}
+                {hasOrderDuplicates ? 'Orden Duplicado (Observada)' : `Incompleta · Faltan ${availableSeats}`}
               </span>
             )}
             {autoObservedCount > 0 && (
-              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-red-50 border border-red-200 text-red-700 text-[11px] font-bold">
+              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-50 border border-amber-300 text-amber-800 text-[11px] font-bold">
                 <AlertTriangle className="w-3 h-3 shrink-0" />
                 {autoObservedCount} en Observación
+              </span>
+            )}
+            {quotaViolationCount > 0 && (
+              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-50 border border-amber-300 text-amber-800 text-[11px] font-bold">
+                <AlertCircle className="w-3 h-3 shrink-0" />
+                {quotaViolationCount} tramo(s) sin cuota (Observada)
               </span>
             )}
           </div>
         </div>
       </div>
+
+      {quotaBlocks.length > 0 && (
+        <div className="bg-slate-50 border border-slate-200 rounded-lg p-3 space-y-2">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+            <span className="font-bold text-slate-800">
+              Control cada 5 lugares (mín. 1 mujer sexo F y 1 persona &le; {QUOTA_YOUTH_MAX_AGE} años)
+            </span>
+            <span className="text-slate-500 font-mono tabular-nums">
+              {quotaBlocks.filter((b) => b.compliant).length}/{quotaBlocks.length} tramos cumplidos
+            </span>
+          </div>
+          <div className="flex flex-wrap gap-2">
+            {quotaBlocks.map((block) => {
+              const failed = block.isBlockFull && !block.compliant;
+              const passed = block.compliant;
+              return (
+                <div
+                  key={`${block.startOrder}-${block.endOrder}`}
+                  className={`px-2.5 py-1.5 rounded-md border text-[11px] font-mono tabular-nums flex items-center gap-2 ${
+                    failed
+                      ? 'bg-amber-50 border-amber-300 text-amber-900 font-semibold'
+                      : passed
+                        ? 'bg-emerald-50 border-emerald-200 text-emerald-800 font-semibold'
+                        : 'bg-white border-slate-200 text-slate-600'
+                  }`}
+                >
+                  <span>
+                    #{block.startOrder}-#{block.endOrder} ({block.filledCount}/5)
+                  </span>
+                  <span className={block.hasFemale ? 'text-emerald-700' : failed ? 'text-amber-800' : 'text-slate-600'}>
+                    F:{block.femaleCount}
+                  </span>
+                  <span className={block.hasYouth ? 'text-emerald-700' : failed ? 'text-amber-800' : 'text-slate-600'}>
+                    &le;{QUOTA_YOUTH_MAX_AGE}:{block.youthCount}
+                  </span>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
 
       {!readOnly && (
         <CandidateLookupInput
@@ -441,11 +607,14 @@ export const PlurinominalListBuilder: React.FC<PlurinominalListBuilderProps> = (
 
           <button
             type="button"
-            onClick={handleFillRemainingFromPadron}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-slate-100 text-slate-700 font-semibold rounded-lg hover:bg-slate-200 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+            disabled={fillingFromPadron}
+            onClick={() => void handleFillRemainingFromPadron()}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-slate-100 text-slate-700 font-semibold rounded-lg hover:bg-slate-200 disabled:opacity-50 transition-colors cursor-pointer whitespace-nowrap shrink-0"
           >
             <Users className="w-3.5 h-3.5 shrink-0" />
-            Asignar desde Padrón ({availableSeats} vacantes)
+            {fillingFromPadron
+              ? 'Consultando Turso...'
+              : `Asignar desde Padrón (${availableSeats} vacantes)`}
           </button>
         </div>
       )}
@@ -496,10 +665,13 @@ export const PlurinominalListBuilder: React.FC<PlurinominalListBuilderProps> = (
                       ) : (
                         <input
                           type="text"
+                          inputMode="numeric"
+                          pattern="[0-9]*"
                           value={batchSlotCedulas[pos] || ''}
-                          onChange={(e) =>
-                            setBatchSlotCedulas((prev) => ({ ...prev, [pos]: e.target.value }))
-                          }
+                          onChange={(e) => {
+                            const numericOnly = e.target.value.replace(/\D/g, '');
+                            setBatchSlotCedulas((prev) => ({ ...prev, [pos]: numericOnly }));
+                          }}
                           placeholder="numero_ced"
                           className="w-full px-2.5 py-1.5 bg-white border border-slate-300 rounded text-xs font-mono text-slate-900"
                         />
@@ -570,13 +742,14 @@ export const PlurinominalListBuilder: React.FC<PlurinominalListBuilderProps> = (
                           <div className="flex items-center gap-1.5">
                             <input
                               type="text"
+                              inputMode="numeric"
+                              pattern="[0-9]*"
                               value={slotCedulas[pos] || ''}
                               onChange={(e) => {
-                                const val = e.target.value;
+                                const val = e.target.value.replace(/\D/g, '');
                                 setSlotCedulas((prev) => ({ ...prev, [pos]: val }));
-                                const trimmed = val.trim();
-                                if (trimmed && padronMap.has(trimmed)) {
-                                  void handleAssignSlotByCedula(pos, trimmed);
+                                if (val && padronMap.has(val)) {
+                                  void handleAssignSlotByCedula(pos, val);
                                 }
                               }}
                               onKeyDown={(e) => {
@@ -585,7 +758,7 @@ export const PlurinominalListBuilder: React.FC<PlurinominalListBuilderProps> = (
                                   void handleAssignSlotByCedula(pos);
                                 }
                               }}
-                              placeholder="Cargar por C.I...."
+                              placeholder="C.I. numérica..."
                               className="w-36 px-2.5 py-1 bg-white border border-slate-300 rounded text-xs font-mono text-slate-900 focus:outline-none focus:border-[#B91C1C]"
                             />
                             <button
@@ -615,16 +788,29 @@ export const PlurinominalListBuilder: React.FC<PlurinominalListBuilderProps> = (
 
               const isDupOrder = (orderCounts.get(cand.orden) || 0) > 1;
               const invalidRange = cand.orden < 1 || cand.orden > sublist.requiredSeats;
-              const padronSource = padronMap.get(cand.numero_ced) || cand;
+              const padronRec = padronMap.get(cand.numero_ced);
+              const padronSource = padronRec
+                ? {
+                    ...cand,
+                    ...padronRec,
+                    n_partido: padronRec.n_partido || cand.n_partido,
+                    sexo: padronRec.sexo || cand.sexo,
+                    fecha_naci: padronRec.fecha_naci || cand.fecha_naci,
+                    fecha_afil: padronRec.fecha_afil || cand.fecha_afil,
+                  }
+                : cand;
               const rowElig = validateCandidateEligibility(padronSource, eligibilityRules);
-              const hasRowAutoObs = !rowElig.ageValid || !rowElig.seccionalValid;
+              const isCrossSublist = Boolean(
+                excludedCedulas && excludedCedulas.has(cand.numero_ced)
+              );
+              const hasRowAutoObs = !rowElig.valid || isCrossSublist;
               const hasManualObs = Boolean((cand.observacion || '').trim());
               const hasAnyObs = hasRowAutoObs || hasManualObs;
               return (
                 <tr
                   key={cand.numero_ced}
                   className={
-                    hasAnyObs ? 'bg-red-50/40 hover:bg-red-50/70' : 'hover:bg-slate-50/70'
+                    hasAnyObs ? 'bg-amber-50/50 hover:bg-amber-50/80' : 'hover:bg-slate-50/70'
                   }
                 >
                   <td className="py-2 px-3">
@@ -676,7 +862,12 @@ export const PlurinominalListBuilder: React.FC<PlurinominalListBuilderProps> = (
                     )}
                   </td>
                   <td className="py-2 px-3 font-mono font-semibold text-slate-800 tabular-nums whitespace-nowrap">
-                    {cand.numero_ced}
+                    <div>{cand.numero_ced}</div>
+                    <div className="text-[10px] font-normal text-slate-500">
+                      Sexo: {(padronSource.sexo || 's/d').trim() || 's/d'} ·{' '}
+                      {rowElig.ageYears !== null ? `${rowElig.ageYears} años` : 'Edad s/d'} ·{' '}
+                      {padronSource.n_partido || 's/d'}
+                    </div>
                   </td>
                   <td className="py-2 px-3">
                     {readOnly ? (
@@ -696,26 +887,50 @@ export const PlurinominalListBuilder: React.FC<PlurinominalListBuilderProps> = (
                     )}
                   </td>
                   <td className="py-2 px-3 space-y-1">
+                    {!rowElig.partyValid && (
+                      <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-50 border border-amber-300 text-amber-800 text-[10px] font-bold">
+                        <AlertTriangle className="w-3 h-3 shrink-0" />
+                        Candidato no Afiliado a la ANR
+                      </span>
+                    )}
+                    {!rowElig.deptValid && (
+                      <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-50 border border-amber-300 text-amber-800 text-[10px] font-bold">
+                        <AlertTriangle className="w-3 h-3 shrink-0" />
+                        Dpto. distinto ({padronSource.desc_dep || 's/d'})
+                      </span>
+                    )}
+                    {!rowElig.affiliationValid && (
+                      <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-50 border border-amber-300 text-amber-800 text-[10px] font-bold">
+                        <AlertTriangle className="w-3 h-3 shrink-0" />
+                        Afiliación &lt; 1 año ({padronSource.fecha_afil || 's/d'})
+                      </span>
+                    )}
                     {!rowElig.ageValid && (
-                      <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-red-50 border border-red-200 text-red-700 text-[10px] font-bold">
+                      <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-50 border border-amber-300 text-amber-800 text-[10px] font-bold">
                         <AlertTriangle className="w-3 h-3 shrink-0" />
                         Edad {rowElig.ageYears !== null ? `${rowElig.ageYears} años` : 's/d'} (&lt;{' '}
                         {eligibilityRules.minAge} años)
                       </span>
                     )}
                     {!rowElig.seccionalValid && (
-                      <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-red-50 border border-red-200 text-red-700 text-[10px] font-bold">
+                      <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-50 border border-amber-300 text-amber-800 text-[10px] font-bold">
                         <AlertTriangle className="w-3 h-3 shrink-0" />
                         Figura en Seccional {padronSource.codigo_sec || 's/d'} (
                         {padronSource.desc_dep || 'Sin Dpto.'}
                         {padronSource.desc_dis ? ` · ${padronSource.desc_dis}` : ''})
                       </span>
                     )}
+                    {isCrossSublist && (
+                      <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-50 border border-amber-300 text-amber-800 text-[10px] font-bold">
+                        <AlertTriangle className="w-3 h-3 shrink-0" />
+                        Figura en otra sublista
+                      </span>
+                    )}
                     {readOnly ? (
                       <span
                         className={`block ${
                           hasManualObs || hasRowAutoObs
-                            ? 'text-red-700 font-semibold'
+                            ? 'text-amber-800 font-semibold'
                             : 'text-slate-700'
                         }`}
                       >
@@ -733,7 +948,7 @@ export const PlurinominalListBuilder: React.FC<PlurinominalListBuilderProps> = (
                         }
                         className={`w-44 px-2 py-1 border rounded text-xs bg-white focus:border-[#B91C1C] focus:outline-none ${
                           hasManualObs
-                            ? 'border-red-300 text-red-700 font-medium'
+                            ? 'border-amber-300 text-amber-800 font-medium'
                             : 'border-slate-200 text-slate-800'
                         }`}
                       />

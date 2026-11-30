@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { Users, CheckCircle2 } from 'lucide-react';
 import { DEPARTAMENTOS_CON_CAPITAL } from '../../data/paraguayElectoralData';
 import {
+  fetchEligiblePadronFromTurso,
   hasAltaPermission,
   hasModificacionPermission,
   saveCandidature,
@@ -15,7 +16,7 @@ import {
   SeatParameters,
   UserProfile,
 } from '../../types/electoral';
-import { validateGroupedCandidature } from '../../utils/validation';
+import { isAnrAffiliated, validateGroupedCandidature } from '../../utils/validation';
 import { CandidaturePreviewModal } from '../CandidaturePreviewModal';
 import { CandidatureReceiptModal } from '../CandidatureReceiptModal';
 import { CandidatureSummaryBar } from '../CandidatureSummaryBar';
@@ -63,6 +64,7 @@ export const AnrModule: React.FC<AnrModuleProps> = ({
   const [observationNote, setObservationNote] = useState('');
   const [sublists, setSublists] = useState<CandidatureSublist[]>([]);
   const [saving, setSaving] = useState(false);
+  const [fillingRegionals, setFillingRegionals] = useState(false);
   const [saveSuccess, setSaveSuccess] = useState<string | null>(null);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [previewOpen, setPreviewOpen] = useState(false);
@@ -155,6 +157,7 @@ export const AnrModule: React.FC<AnrModuleProps> = ({
       validateGroupedCandidature(sublists, padronMap, {
         listNumber,
         title: effectiveTitle,
+        moduleType: 'ANR_NACIONAL_REGIONAL',
       }),
     [sublists, padronMap, listNumber, effectiveTitle]
   );
@@ -163,49 +166,77 @@ export const AnrModule: React.FC<AnrModuleProps> = ({
     setSublists((prev) => prev.map((s) => (s.key === key ? updated : s)));
   };
 
-  const handleFillAllRegionalVacancies = () => {
-    const usedElsewhere = new Set<string>();
-    sublists.forEach((s) => {
-      s.candidates.forEach((c) => usedElsewhere.add(c.numero_ced));
-    });
+  const handleFillAllRegionalVacancies = async () => {
+    setFillingRegionals(true);
+    setSaveError(null);
+    try {
+      const usedElsewhere = new Set<string>();
+      sublists.forEach((s) => {
+        s.candidates.forEach((c) => usedElsewhere.add(c.numero_ced));
+      });
 
-    const eligiblePool = padronCatalog.filter(
-      (r) => Boolean(r.numero_ced) && !usedElsewhere.has(r.numero_ced)
-    );
-    let poolIdx = 0;
+      const remoteRows = await fetchEligiblePadronFromTurso({ limit: 250 });
+      const mergedMap = new Map<string, PadronRecord>();
+      for (const r of remoteRows) {
+        if (r.numero_ced) mergedMap.set(r.numero_ced, r);
+      }
+      for (const r of padronCatalog) {
+        if (r.numero_ced && !mergedMap.has(r.numero_ced)) {
+          mergedMap.set(r.numero_ced, r);
+        }
+      }
 
-    setSublists((prev) =>
-      prev.map((sub) => {
-        if (!sub.key.startsWith('regional_') || sub.candidates.length >= sub.requiredSeats) {
-          return sub;
-        }
-        const existingOrders = new Set(sub.candidates.map((c) => c.orden));
-        const additions: CandidateEntry[] = [];
-        for (let order = 1; order <= sub.requiredSeats; order++) {
-          if (existingOrders.has(order)) continue;
-          if (poolIdx >= eligiblePool.length) break;
-          const rec = eligiblePool[poolIdx++];
-          additions.push({
-            orden: order,
-            numero_ced: rec.numero_ced,
-            apellido: rec.apellido,
-            nombre: rec.nombre,
-            cod_dpto: rec.cod_dpto,
-            desc_dep: rec.desc_dep,
-            cod_dist: rec.cod_dist,
-            desc_dis: rec.desc_dis,
-            codigo_sec: rec.codigo_sec,
-            fecha_naci: rec.fecha_naci,
-            fecha_afil: rec.fecha_afil,
-            cargoLabel: sub.cargo,
-          });
-        }
-        return {
-          ...sub,
-          candidates: [...sub.candidates, ...additions].sort((a, b) => a.orden - b.orden),
-        };
-      })
-    );
+      const eligiblePool = Array.from(mergedMap.values()).filter(
+        (r) =>
+          Boolean(r.numero_ced) &&
+          !usedElsewhere.has(r.numero_ced) &&
+          isAnrAffiliated(r.n_partido)
+      );
+      let poolIdx = 0;
+
+      setSublists((prev) =>
+        prev.map((sub) => {
+          if (!sub.key.startsWith('regional_') || sub.candidates.length >= sub.requiredSeats) {
+            return sub;
+          }
+          const existingOrders = new Set(sub.candidates.map((c) => c.orden));
+          const additions: CandidateEntry[] = [];
+          for (let order = 1; order <= sub.requiredSeats; order++) {
+            if (existingOrders.has(order)) continue;
+            if (poolIdx >= eligiblePool.length) break;
+            const rec = eligiblePool[poolIdx++];
+            additions.push({
+              orden: order,
+              numero_ced: rec.numero_ced,
+              apellido: rec.apellido,
+              nombre: rec.nombre,
+              cod_dpto: rec.cod_dpto,
+              desc_dep: rec.desc_dep,
+              cod_dist: rec.cod_dist,
+              desc_dis: rec.desc_dis,
+              codigo_sec: rec.codigo_sec,
+              fecha_naci: rec.fecha_naci,
+              fecha_afil: rec.fecha_afil,
+              n_partido: rec.n_partido,
+              sexo: rec.sexo,
+              cargoLabel: sub.cargo,
+            });
+          }
+          return {
+            ...sub,
+            candidates: [...sub.candidates, ...additions].sort((a, b) => a.orden - b.orden),
+          };
+        })
+      );
+    } catch (err) {
+      setSaveError(
+        err instanceof Error
+          ? err.message
+          : 'Error consultando afiliados en Turso para segmentos regionales.'
+      );
+    } finally {
+      setFillingRegionals(false);
+    }
   };
 
   const handleSave = async () => {
@@ -223,8 +254,12 @@ export const AnrModule: React.FC<AnrModuleProps> = ({
         departamento: 'Nacional y 17 Dptos + Capital',
         seccional: '',
         sublists,
+        totalCandidates: validation.totalLoaded,
+        requiredCandidates: validation.totalRequired,
+        isComplete: validation.isComplete,
+        hasObservations: validation.hasObservations,
+        observationNote: observationNote || validation.autoObservationText,
         changeNote,
-        observationNote,
         actor: currentUser,
         staffUids,
       });
@@ -235,9 +270,11 @@ export const AnrModule: React.FC<AnrModuleProps> = ({
       };
       setSavedReceipt(delivered.isComplete ? delivered : null);
       setSaveSuccess(
-        saved.reviewStatus === 'OBSERVADA'
-          ? `Paquete ANR "${saved.title}" guardado en estado OBSERVADA (v${saved.versionNumber}) con ${saved.totalCandidates}/${saved.requiredCandidates} escaños: ${saved.reviewComment}`
-          : `Paquete ANR "${saved.title}" confirmado (v${saved.versionNumber}) con ${saved.totalCandidates} escaños completos.`
+        saved.reviewStatus === 'INCOMPLETA'
+          ? `Paquete ANR "${saved.title}" guardado en estado INCOMPLETA (v${saved.versionNumber}) con ${saved.totalCandidates}/${saved.requiredCandidates} escaños: ${saved.reviewComment}`
+          : saved.reviewStatus === 'OBSERVADA'
+            ? `Paquete ANR "${saved.title}" guardado en estado OBSERVADA (v${saved.versionNumber}) con ${saved.totalCandidates}/${saved.requiredCandidates} escaños: ${saved.reviewComment}`
+            : `Paquete ANR "${saved.title}" confirmado (v${saved.versionNumber}) con ${saved.totalCandidates} escaños completos.`
       );
       if (editingCandidature) onClearEditing();
       onSaved(saved);
@@ -264,10 +301,11 @@ export const AnrModule: React.FC<AnrModuleProps> = ({
     totalCandidates: validation.totalLoaded,
     requiredCandidates: validation.totalRequired,
     isComplete: validation.isComplete,
-    reviewStatus: validation.hasObservations ? 'OBSERVADA' : 'PENDIENTE',
-    reviewComment: validation.hasObservations
-      ? observationNote || validation.autoObservationText
-      : observationNote,
+    reviewStatus: validation.derivedStatus,
+    reviewComment:
+      !validation.isComplete || validation.hasObservations
+        ? observationNote || validation.autoObservationText
+        : observationNote,
     reviewedByUid: editingCandidature?.reviewedByUid || '',
     versionNumber: editingCandidature ? editingCandidature.versionNumber + 1 : 1,
     createdByUid: currentUser.uid,
@@ -357,11 +395,14 @@ export const AnrModule: React.FC<AnrModuleProps> = ({
           {sectionTab === 'segmento_regional' && !readOnly && (
             <button
               type="button"
-              onClick={handleFillAllRegionalVacancies}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-slate-100 text-slate-800 text-xs font-semibold rounded-lg hover:bg-slate-200 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+              disabled={fillingRegionals}
+              onClick={() => void handleFillAllRegionalVacancies()}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-slate-100 text-slate-800 text-xs font-semibold rounded-lg hover:bg-slate-200 disabled:opacity-50 transition-colors cursor-pointer whitespace-nowrap shrink-0"
             >
               <Users className="w-3.5 h-3.5" />
-              Asignar Habilitados en 18 Regionales
+              {fillingRegionals
+                ? 'Consultando Turso...'
+                : 'Asignar Habilitados en 18 Regionales'}
             </button>
           )}
         </div>
@@ -409,6 +450,7 @@ export const AnrModule: React.FC<AnrModuleProps> = ({
             sublist={sub}
             padronCatalog={padronCatalog}
             padronMap={padronMap}
+            moduleType="ANR_NACIONAL_REGIONAL"
             onChange={(updated) => handleSublistChange(sub.key, updated)}
             excludedCedulas={getExcludedCedulas(sub.key)}
             readOnly={readOnly}

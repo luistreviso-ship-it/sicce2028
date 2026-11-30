@@ -6,6 +6,7 @@ import {
   Trash2,
   AlertCircle,
   KeyRound,
+  Database,
 } from 'lucide-react';
 import {
   createOrUpdateUserInvitation,
@@ -16,15 +17,18 @@ import {
 } from '../../services/firestoreService';
 import {
   getDefaultPermissionsForRole,
+  PadronRecord,
   UserInvitation,
   UserPermissions,
   UserProfile,
   UserRole,
 } from '../../types/electoral';
+import { DatabaseMigrationPanel } from './DatabaseMigrationPanel';
 
 interface UsersRolesViewProps {
   users: UserProfile[];
   invitations: UserInvitation[];
+  padronCatalog: PadronRecord[];
   currentUser: UserProfile;
   staffUids: string[];
   onRefresh: () => void;
@@ -33,11 +37,12 @@ interface UsersRolesViewProps {
 export const UsersRolesView: React.FC<UsersRolesViewProps> = ({
   users,
   invitations,
+  padronCatalog,
   currentUser,
   staffUids,
   onRefresh,
 }) => {
-  const [activeTab, setActiveTab] = useState<'activos' | 'invitaciones'>('activos');
+  const [activeTab, setActiveTab] = useState<'activos' | 'invitaciones' | 'migracion'>('activos');
   const [showCreateForm, setShowCreateForm] = useState(false);
   const [updatingId, setUpdatingId] = useState<string | null>(null);
   const [confirmDeleteUid, setConfirmDeleteUid] = useState<string | null>(null);
@@ -195,7 +200,7 @@ export const UsersRolesView: React.FC<UsersRolesViewProps> = ({
     setNotice(null);
     setErrorMsg(null);
     try {
-      await deleteUserInvitation(inv.id, inv.email, currentUser, staffUids);
+      await deleteUserInvitation(inv, currentUser, staffUids);
       setConfirmDeleteInviteId(null);
       setNotice(`Autorización eliminada para ${inv.email}.`);
       onRefresh();
@@ -235,16 +240,30 @@ export const UsersRolesView: React.FC<UsersRolesViewProps> = ({
               <KeyRound className="w-3.5 h-3.5 text-[#B91C1C]" />
               Pre-Autorizados ({invitations.length})
             </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab('migracion')}
+              className={`inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-md cursor-pointer whitespace-nowrap ${
+                activeTab === 'migracion'
+                  ? 'bg-white text-slate-900 shadow-sm'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              <Database className="w-3.5 h-3.5 text-[#B91C1C]" />
+              Migración / Respaldo BD
+            </button>
           </div>
 
-          <button
-            type="button"
-            onClick={() => setShowCreateForm((v) => !v)}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-[#B91C1C] text-white text-xs font-semibold rounded-lg hover:bg-[#991B1B] cursor-pointer whitespace-nowrap"
-          >
-            <UserPlus className="w-3.5 h-3.5" />
-            {showCreateForm ? 'Ocultar Alta de Usuario' : 'Alta / Autorizar Usuario'}
-          </button>
+          {activeTab !== 'migracion' && (
+            <button
+              type="button"
+              onClick={() => setShowCreateForm((v) => !v)}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-[#B91C1C] text-white text-xs font-semibold rounded-lg hover:bg-[#991B1B] cursor-pointer whitespace-nowrap"
+            >
+              <UserPlus className="w-3.5 h-3.5" />
+              {showCreateForm ? 'Ocultar Alta de Usuario' : 'Alta / Autorizar Usuario'}
+            </button>
+          )}
         </div>
 
         {notice && (
@@ -715,6 +734,15 @@ export const UsersRolesView: React.FC<UsersRolesViewProps> = ({
           </div>
         )}
         </div>
+      )}
+
+      {activeTab === 'migracion' && (
+        <DatabaseMigrationPanel
+          currentUser={currentUser}
+          staffUids={staffUids}
+          padronCatalog={padronCatalog}
+          onMigrated={onRefresh}
+        />
       )}
       </div>
     </div>

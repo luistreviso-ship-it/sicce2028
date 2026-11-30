@@ -1,13 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { onAuthStateChanged, signInWithPopup, signOut } from 'firebase/auth';
 import {
-  collection,
-  doc,
-  onSnapshot,
-  query,
-  where,
-} from 'firebase/firestore';
-import {
   Bell,
   Building2,
   ClipboardCheck,
@@ -17,6 +10,7 @@ import {
   History,
   Landmark,
   LayoutDashboard,
+  Layers,
   LogOut,
   Menu,
   Shield,
@@ -28,6 +22,7 @@ import { ErrorBoundary } from './components/ErrorBoundary';
 import { LoginScreen } from './components/LoginScreen';
 import { AnrModule } from './components/modules/AnrModule';
 import { AuditAndVersionsView } from './components/modules/AuditAndVersionsView';
+import { CandidaturasView } from './components/modules/CandidaturasView';
 import { FiscalizacionView } from './components/modules/FiscalizacionView';
 import { NationalModule } from './components/modules/NationalModule';
 import { PadronView } from './components/modules/PadronView';
@@ -36,26 +31,16 @@ import { SeatParametersView } from './components/modules/SeatParametersView';
 import { SeccionalModule } from './components/modules/SeccionalModule';
 import { UsersRolesView } from './components/modules/UsersRolesView';
 import { createDefaultSeatParameters } from './data/paraguayElectoralData';
-import {
-  auth,
-  db,
-  googleProvider,
-  handleFirestoreError,
-  OperationType,
-} from './lib/firebase';
+import { auth, googleProvider } from './lib/firebase';
 import {
   ensureUserProfile,
-  fetchAllCandidaturesViaDirectory,
-  fetchAllStaffProfiles,
-  fetchAllUserInvitations,
-  fetchAuditLogs,
-  fetchListVersionsByCandidatures,
-  fetchPadronCatalogFromIndex,
+  fetchBootstrapData,
   getEffectivePermissions,
-  isBootstrappedAdminEmail,
+  lookupPadronBatch,
   markNotificationRead,
-  PadronCatalogDoc,
-  seedInitialDataIfNeeded,
+  subscribePadronRecordsDiscovered,
+  TursoApiError,
+  updateSeatParameters,
 } from './services/firestoreService';
 import {
   AppRoute,
@@ -67,13 +52,13 @@ import {
   PadronRecord,
   SeatParameters,
   SYSTEM_NAME,
-  SystemDirectory,
   UserInvitation,
   UserProfile,
 } from './types/electoral';
 
 const ROUTE_LABELS: Record<AppRoute, string> = {
   dashboard: 'Panel General',
+  candidaturas: 'Candidaturas',
   nacional: 'Autoridades Nacionales',
   anr: 'Candidaturas ANR',
   seccionales: 'Seccionales ANR',
@@ -85,9 +70,38 @@ const ROUTE_LABELS: Record<AppRoute, string> = {
   usuarios: 'Roles y Permisos',
 };
 
+function mergePadronLists(
+  existing: PadronRecord[],
+  incoming: PadronRecord[]
+): PadronRecord[] {
+  if (incoming.length === 0) return existing;
+  const map = new Map<string, PadronRecord>();
+  for (const r of existing) {
+    if (r.numero_ced) map.set(r.numero_ced, r);
+  }
+  let changed = false;
+  for (const r of incoming) {
+    if (!r.numero_ced) continue;
+    const prev = map.get(r.numero_ced);
+    if (
+      !prev ||
+      prev.apellido !== r.apellido ||
+      prev.nombre !== r.nombre ||
+      prev.codigo_sec !== r.codigo_sec ||
+      prev.desc_dep !== r.desc_dep
+    ) {
+      map.set(r.numero_ced, r);
+      changed = true;
+    }
+  }
+  return changed ? Array.from(map.values()) : existing;
+}
+
 function AppContent() {
   const [authReady, setAuthReady] = useState(false);
   const [currentUser, setCurrentUser] = useState<UserProfile | null>(null);
+  const [fbSignedInEmail, setFbSignedInEmail] = useState<string | null>(null);
+  const [tursoNotConfigured, setTursoNotConfigured] = useState(false);
   const [loginLoading, setLoginLoading] = useState(false);
   const [loginError, setLoginError] = useState<string | null>(null);
 
@@ -100,7 +114,7 @@ function AppContent() {
     createDefaultSeatParameters('system')
   );
   const [padronCatalog, setPadronCatalog] = useState<PadronRecord[]>([]);
-  const [directory, setDirectory] = useState<SystemDirectory | null>(null);
+  const [padronTotalCount, setPadronTotalCount] = useState<number>(0);
   const [candidatures, setCandidatures] = useState<Candidature[]>([]);
   const [listVersions, setListVersions] = useState<ListVersion[]>([]);
   const [auditLogs, setAuditLogs] = useState<AuditLog[]>([]);
@@ -111,126 +125,102 @@ function AppContent() {
   const [editingCandidature, setEditingCandidature] = useState<Candidature | null>(null);
   const [dataLoading, setDataLoading] = useState(false);
 
-  // Auth listener
+  useEffect(() => {
+    return subscribePadronRecordsDiscovered((records) => {
+      setPadronCatalog((prev) => mergePadronLists(prev, records));
+    });
+  }, []);
+
+  const applyBootstrapPayload = useCallback(
+    async (
+      boot: Awaited<ReturnType<typeof fetchBootstrapData>>,
+      profile: UserProfile
+    ) => {
+      let resolvedSeatParams = boot.seatParams;
+      if (!resolvedSeatParams && profile.role === 'admin') {
+        const defaults = createDefaultSeatParameters(profile.uid);
+        resolvedSeatParams = await updateSeatParameters(defaults, profile, [profile.uid]);
+      }
+      if (resolvedSeatParams) setSeatParams(resolvedSeatParams);
+
+      setPadronTotalCount(boot.padronStats.totalCount);
+      setPadronCatalog((prev) => mergePadronLists(prev, boot.padronStats.sampleRecords));
+      setCandidatures(boot.candidatures);
+      setListVersions(boot.listVersions);
+      setAuditLogs(boot.auditLogs);
+      setNotifications(boot.notifications);
+      setStaffProfiles(boot.staffProfiles);
+      setUserInvitations(boot.userInvitations);
+
+      const candCedulas = Array.from(
+        new Set(
+          boot.candidatures.flatMap((c) =>
+            c.sublists.flatMap((s) => s.candidates.map((cand) => cand.numero_ced))
+          )
+        )
+      ).filter(Boolean);
+
+      if (candCedulas.length > 0) {
+        for (let i = 0; i < candCedulas.length; i += 400) {
+          await lookupPadronBatch(candCedulas.slice(i, i + 400));
+        }
+      }
+    },
+    []
+  );
+
+  // Auth listener & Turso session bootstrap
   useEffect(() => {
     const unsub = onAuthStateChanged(auth, async (fbUser) => {
       if (!fbUser) {
         setCurrentUser(null);
+        setFbSignedInEmail(null);
+        setTursoNotConfigured(false);
         setAuthReady(true);
         return;
       }
+      setFbSignedInEmail(fbUser.email || null);
       setDataLoading(true);
+      setLoginError(null);
       try {
         const profile = await ensureUserProfile(fbUser);
         setCurrentUser(profile);
-        const seeded = await seedInitialDataIfNeeded(profile);
-        if (seeded.seatParams) setSeatParams(seeded.seatParams);
-        if (seeded.padronRecords.length > 0) setPadronCatalog(seeded.padronRecords);
+        setTursoNotConfigured(false);
+        if (profile.active) {
+          const boot = await fetchBootstrapData();
+          await applyBootstrapPayload(boot, profile);
+        }
       } catch (err) {
-        setLoginError(
-          err instanceof Error ? err.message : 'Error al inicializar perfil de usuario.'
-        );
+        if (err instanceof TursoApiError && err.code === 'TURSO_NOT_CONFIGURED') {
+          setTursoNotConfigured(true);
+          setCurrentUser(null);
+        } else {
+          setLoginError(
+            err instanceof Error ? err.message : 'Error al conectar con Turso.'
+          );
+        }
       } finally {
         setAuthReady(true);
         setDataLoading(false);
       }
     });
     return () => unsub();
-  }, []);
-
-  const isBootAdmin = isBootstrappedAdminEmail(currentUser?.email);
-
-  // Real-time listeners for core configuration, catalog, directory, and notifications
-  useEffect(() => {
-    if (!currentUser || !currentUser.active) return;
-
-    const unsubSeats = onSnapshot(
-      doc(db, 'seat_parameters', 'anr_2027'),
-      (snap) => {
-        if (snap.exists()) {
-          setSeatParams(snap.data() as SeatParameters);
-        }
-      },
-      (error) => handleFirestoreError(error, OperationType.GET, 'seat_parameters/anr_2027')
-    );
-
-    let catalogSyncSeq = 0;
-    const unsubCatalog = onSnapshot(
-      doc(db, 'padron_catalog', 'index_v1'),
-      (snap) => {
-        if (snap.exists()) {
-          const seq = ++catalogSyncSeq;
-          const data = snap.data() as PadronCatalogDoc;
-          void fetchPadronCatalogFromIndex(data).then((allRecords) => {
-            if (seq === catalogSyncSeq) {
-              setPadronCatalog(allRecords);
-            }
-          });
-        }
-      },
-      (error) => handleFirestoreError(error, OperationType.GET, 'padron_catalog/index_v1')
-    );
-
-    const unsubDir = onSnapshot(
-      doc(db, 'system_directory', 'main'),
-      (snap) => {
-        if (snap.exists()) {
-          setDirectory(snap.data() as SystemDirectory);
-        }
-      },
-      (error) => handleFirestoreError(error, OperationType.GET, 'system_directory/main')
-    );
-
-    const notifQuery = query(
-      collection(db, 'notifications'),
-      where('targetUid', '==', currentUser.uid)
-    );
-    const unsubNotifs = onSnapshot(
-      notifQuery,
-      (snap) => {
-        const items = snap.docs.map((d) => d.data() as NotificationItem);
-        items.sort((a, b) => {
-          const sa = (a.createdAt as { seconds?: number } | undefined)?.seconds || 0;
-          const sb = (b.createdAt as { seconds?: number } | undefined)?.seconds || 0;
-          return sb - sa;
-        });
-        setNotifications(items);
-      },
-      (error) => handleFirestoreError(error, OperationType.LIST, 'notifications')
-    );
-
-    return () => {
-      unsubSeats();
-      unsubCatalog();
-      unsubDir();
-      unsubNotifs();
-    };
-  }, [currentUser]);
+  }, [applyBootstrapPayload]);
 
   const refreshCollections = useCallback(async () => {
     if (!currentUser || !currentUser.active) return;
-    const [cands, vers, logs] = await Promise.all([
-      fetchAllCandidaturesViaDirectory(directory),
-      fetchListVersionsByCandidatures(currentUser.uid, isBootAdmin),
-      fetchAuditLogs(currentUser.uid, isBootAdmin),
-    ]);
-    setCandidatures(cands);
-    setListVersions(vers);
-    setAuditLogs(logs);
-
-    if (currentUser.role === 'admin') {
-      const [profiles, invites] = await Promise.all([
-        fetchAllStaffProfiles(directory, currentUser),
-        fetchAllUserInvitations(directory, currentUser),
-      ]);
-      setStaffProfiles(profiles);
-      setUserInvitations(invites);
+    try {
+      const boot = await fetchBootstrapData();
+      await applyBootstrapPayload(boot, currentUser);
+      setTursoNotConfigured(false);
+    } catch (err) {
+      if (err instanceof TursoApiError && err.code === 'TURSO_NOT_CONFIGURED') {
+        setTursoNotConfigured(true);
+      } else {
+        console.error('Error actualizando datos desde Turso:', err);
+      }
     }
-  }, [currentUser, directory, isBootAdmin]);
-
-  useEffect(() => {
-    void refreshCollections();
-  }, [refreshCollections]);
+  }, [currentUser, applyBootstrapPayload]);
 
   const padronMap = useMemo(() => {
     const map = new Map<string, PadronRecord>();
@@ -241,11 +231,10 @@ function AppContent() {
   }, [padronCatalog]);
 
   const staffUids = useMemo(() => {
-    if (directory?.staffUids && directory.staffUids.length > 0) {
-      return directory.staffUids;
-    }
+    const active = staffProfiles.filter((u) => u.active).map((u) => u.uid);
+    if (active.length > 0) return active;
     return currentUser ? [currentUser.uid] : [];
-  }, [directory, currentUser]);
+  }, [staffProfiles, currentUser]);
 
   const handleSignIn = async () => {
     setLoginLoading(true);
@@ -308,6 +297,52 @@ function AppContent() {
     );
   }
 
+  if (tursoNotConfigured) {
+    return (
+      <div className="min-h-screen bg-[#F8FAFC] flex items-center justify-center p-6">
+        <div className="max-w-lg w-full bg-white border border-slate-200 rounded-xl p-8 space-y-4">
+          <div className="flex items-center gap-3">
+            <div className="w-10 h-10 rounded-lg bg-amber-50 border border-amber-200 flex items-center justify-center text-amber-800 shrink-0">
+              <Database className="w-5 h-5" />
+            </div>
+            <div>
+              <h1 className="text-base font-bold text-slate-900">
+                Conexión a Turso pendiente de configuración
+              </h1>
+              <p className="text-xs text-slate-500">
+                Sesión verificada: {fbSignedInEmail || 'Usuario autenticado'}
+              </p>
+            </div>
+          </div>
+          <p className="text-xs text-slate-700 leading-relaxed">
+            Para consultar el <strong className="font-semibold">PadronANR</strong> y registrar candidaturas directamente en Turso (sin base de datos local), configure las variables de entorno del servidor en{' '}
+            <strong className="font-semibold">AI Studio → Settings → Secrets</strong>:
+          </p>
+          <ul className="text-xs font-mono bg-slate-50 border border-slate-200 rounded-lg p-3 space-y-1 text-slate-800">
+            <li>TURSO_DATABASE_URL = libsql://tu-base.turso.io</li>
+            <li>TURSO_AUTH_TOKEN = tu-token-de-turso</li>
+          </ul>
+          <div className="flex flex-wrap items-center justify-end gap-2 pt-2">
+            <button
+              type="button"
+              onClick={() => void handleSignOut()}
+              className="px-3.5 py-2 border border-slate-300 bg-white text-slate-700 text-xs font-semibold rounded-lg hover:bg-slate-50 cursor-pointer"
+            >
+              Cerrar Sesión
+            </button>
+            <button
+              type="button"
+              onClick={() => window.location.reload()}
+              className="px-4 py-2 bg-[#B91C1C] text-white text-xs font-semibold rounded-lg hover:bg-[#991B1B] cursor-pointer"
+            >
+              Reintentar Conexión con Turso
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
   if (!currentUser) {
     return (
       <LoginScreen
@@ -362,6 +397,7 @@ function AppContent() {
     {
       title: 'Control y Documentación',
       items: [
+        { id: 'candidaturas', label: 'Candidaturas', icon: Layers },
         { id: 'fiscalizacion', label: 'Fiscalización Tribunal', icon: ClipboardCheck },
         { id: 'reportes', label: 'Reportes e Informes', icon: FileSpreadsheet },
         { id: 'padron', label: 'Base PadronANR', icon: Database },
@@ -554,7 +590,15 @@ function AppContent() {
                         key={n.id}
                         type="button"
                         onClick={() => {
-                          if (!n.read) void markNotificationRead(n);
+                          if (!n.read) {
+                            void markNotificationRead(n).then(() => {
+                              setNotifications((prev) =>
+                                prev.map((item) =>
+                                  item.id === n.id ? { ...item, read: true } : item
+                                )
+                              );
+                            });
+                          }
                         }}
                         className={`w-full text-left p-3.5 hover:bg-slate-50 cursor-pointer block ${
                           n.read ? 'bg-white' : 'bg-red-50/40'
@@ -576,10 +620,10 @@ function AppContent() {
 
         {/* Viewport Workspace */}
         <main className="flex-1 p-6 lg:p-8 max-w-7xl w-full mx-auto">
-          {padronCatalog.length === 0 && (
+          {padronTotalCount === 0 && (
             <div className="mb-6 bg-amber-50 border border-amber-200 rounded-xl p-4 text-xs text-amber-900 flex flex-wrap items-center justify-between gap-3">
               <span>
-                La base de datos PadronANR se encuentra vacía (0 registros). Importe un archivo CSV/Excel o restaure la base desde el módulo Base PadronANR.
+                No se detectaron registros disponibles en la tabla padron2026 de Turso. Verifique la conexión o consulte una cédula desde Base PadronANR.
               </span>
               <button
                 type="button"
@@ -593,11 +637,20 @@ function AppContent() {
 
           {route === 'dashboard' && (
             <DashboardOverview
-              currentUser={currentUser}
-              seatParams={seatParams}
               padronCatalog={padronCatalog}
+              padronTotalCount={padronTotalCount}
               candidatures={candidatures}
               onNavigate={handleRouteChange}
+            />
+          )}
+
+          {route === 'candidaturas' && (
+            <CandidaturasView
+              candidatures={candidatures}
+              currentUser={currentUser}
+              staffUids={staffUids}
+              onEditCandidature={handleEditCandidature}
+              onRefresh={() => void refreshCollections()}
             />
           )}
 
@@ -655,12 +708,7 @@ function AppContent() {
           {route === 'padron' && (
             <PadronView
               padronCatalog={padronCatalog}
-              currentUser={currentUser}
-              staffUids={staffUids}
-              onCatalogUpdated={(next) => {
-                setPadronCatalog(next);
-                void refreshCollections();
-              }}
+              padronTotalCount={padronTotalCount}
             />
           )}
 
@@ -696,6 +744,7 @@ function AppContent() {
             <UsersRolesView
               users={staffProfiles}
               invitations={userInvitations}
+              padronCatalog={padronCatalog}
               currentUser={currentUser}
               staffUids={staffUids}
               onRefresh={() => void refreshCollections()}
