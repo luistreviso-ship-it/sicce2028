@@ -190,7 +190,31 @@ let padronHasAuditCols = true;
 let padronIsReadOnlyExternal = false;
 let padronHasNameIndex = false;
 let padronHasDeptIndex = false;
+let padronCedIsNumeric = true;
+let padronSecIsNumeric = true;
 let cachedPadronTotal: number | null = null;
+
+const STATIC_PADRON_TOTAL = 5043154;
+const STATIC_DEPARTAMENTOS = [
+  'Capital',
+  'Concepción',
+  'San Pedro',
+  'Cordillera',
+  'Guairá',
+  'Caaguazú',
+  'Caazapá',
+  'Itapúa',
+  'Misiones',
+  'Paraguarí',
+  'Alto Paraná',
+  'Central',
+  'Ñeembucú',
+  'Amambay',
+  'Canindeyú',
+  'Presidente Hayes',
+  'Boquerón',
+  'Alto Paraguay',
+];
 
 const PADRON_CANONICAL_FIELDS = [
   'cod_dpto',
@@ -289,12 +313,76 @@ function normalizeTextKey(val: string): string {
     .trim();
 }
 
+function cleanPadronCedula(raw: string): string {
+  return raw.replace(/[.\s]/g, '').trim();
+}
+
+function toPadronCedulaParam(raw: string): string | number | null {
+  const clean = cleanPadronCedula(raw);
+  if (!clean || !/^\d+$/.test(clean)) return null;
+  if (padronCedIsNumeric) {
+    const num = Number(clean);
+    return Number.isSafeInteger(num) ? num : null;
+  }
+  return clean;
+}
+
+function toPadronSeccionalParam(raw: string): string | number | null {
+  const cleaned = raw
+    .trim()
+    .replace(/^secc(?:ional)?\.?\s*/i, '')
+    .replace(/[.\s]/g, '');
+  if (!cleaned) return null;
+  if (padronSecIsNumeric) {
+    const num = Number(cleaned);
+    return Number.isSafeInteger(num) ? num : null;
+  }
+  return /^\d+$/.test(cleaned) ? String(Number(cleaned)) : cleaned;
+}
+
 async function getPadronTotalCount(client: Client, forceRefresh = false): Promise<number> {
   if (!forceRefresh && cachedPadronTotal !== null) {
     return cachedPadronTotal;
   }
-  const countRes = await client.execute(`SELECT COUNT(*) AS cnt FROM "${activePadronTable}"`);
-  cachedPadronTotal = Number(countRes.rows[0]?.cnt ?? 0);
+
+  // Avoid SELECT COUNT(*) full table scan on large external padron tables (5M+ rows)
+  if (padronIsReadOnlyExternal || activePadronTable.toLowerCase() === 'padron') {
+    try {
+      const statRes = await client.execute({
+        sql: 'SELECT stat FROM sqlite_stat1 WHERE tbl = ? LIMIT 1',
+        args: [activePadronTable],
+      });
+      const statStr = String(statRes.rows[0]?.stat || '').trim();
+      const firstNum = Number.parseInt(statStr.split(/\s+/)[0] || '', 10);
+      if (Number.isFinite(firstNum) && firstNum > 0) {
+        cachedPadronTotal = firstNum;
+        return cachedPadronTotal;
+      }
+    } catch {
+      // sqlite_stat1 may not exist; fall back to O(1) MAX(rowid) or static total
+    }
+
+    try {
+      const maxRes = await client.execute(
+        `SELECT COALESCE(MAX(rowid), 0) AS cnt FROM "${activePadronTable}"`
+      );
+      const maxRowId = Number(maxRes.rows[0]?.cnt ?? 0);
+      if (Number.isFinite(maxRowId) && maxRowId > 0) {
+        cachedPadronTotal = maxRowId;
+        return cachedPadronTotal;
+      }
+    } catch {
+      // Table might be WITHOUT ROWID; use static cached value
+    }
+
+    cachedPadronTotal = STATIC_PADRON_TOTAL;
+    return cachedPadronTotal;
+  }
+
+  const maxRes = await client.execute(
+    `SELECT COALESCE(MAX(rowid), 0) AS cnt FROM "${activePadronTable}"`
+  ).catch(() => null);
+  cachedPadronTotal = Number(maxRes?.rows[0]?.cnt ?? 0);
   return cachedPadronTotal;
 }
 
@@ -355,16 +443,20 @@ async function ensureSchema(): Promise<Client> {
       interface CandidateMeta {
         name: string;
         colMap: Map<string, string>;
+        colTypes: Map<string, string>;
         hasRows: boolean;
       }
       const validCandidates: CandidateMeta[] = [];
       for (const candidate of orderedCandidates) {
         const info = await client.execute(`PRAGMA table_info("${candidate}")`);
         const rawCols = new Map<string, string>();
+        const rawColTypes = new Map<string, string>();
         for (const row of info.rows) {
           const rawCol = String(row.name || '').trim();
+          const rawType = String(row.type || '').trim().toUpperCase();
           if (rawCol && isValidSqlIdentifier(rawCol)) {
             rawCols.set(rawCol.toLowerCase(), rawCol);
+            rawColTypes.set(rawCol.toLowerCase(), rawType);
           }
         }
         const resolved = resolveCanonicalColMap(rawCols);
@@ -375,6 +467,7 @@ async function ensureSchema(): Promise<Client> {
           validCandidates.push({
             name: candidate,
             colMap: resolved,
+            colTypes: rawColTypes,
             hasRows: probe.rows.length > 0,
           });
         }
@@ -389,10 +482,54 @@ async function ensureSchema(): Promise<Client> {
         padronHasAuditCols =
           chosen.colMap.has('created_by_uid') && chosen.colMap.has('created_at');
         padronIsReadOnlyExternal = !padronHasAuditCols;
+
+        const actualCedCol = chosen.colMap.get('numero_ced');
+        const actualSecCol = chosen.colMap.get('codigo_sec');
+        const declaredCedType = actualCedCol
+          ? chosen.colTypes.get(actualCedCol.toLowerCase()) || ''
+          : '';
+        const declaredSecType = actualSecCol
+          ? chosen.colTypes.get(actualSecCol.toLowerCase()) || ''
+          : '';
+
+        let sampleCedType = '';
+        let sampleSecType = '';
+        if (chosen.hasRows && (actualCedCol || actualSecCol)) {
+          const typeProbe = await client
+            .execute(
+              `SELECT ${actualCedCol ? `typeof("${actualCedCol}") AS ced_type` : `'text' AS ced_type`}, ${
+                actualSecCol ? `typeof("${actualSecCol}") AS sec_type` : `'text' AS sec_type`
+              } FROM "${chosen.name}" LIMIT 1`
+            )
+            .catch(() => null);
+          sampleCedType = String(typeProbe?.rows[0]?.ced_type || '').toLowerCase();
+          sampleSecType = String(typeProbe?.rows[0]?.sec_type || '').toLowerCase();
+        }
+
+        const isNumericAffinity = (sampleType: string, declaredType: string, fallback: boolean) => {
+          if (sampleType === 'integer' || sampleType === 'real') return true;
+          if (sampleType === 'text') return false;
+          if (/INT|NUM|REAL|DEC/i.test(declaredType)) return true;
+          if (/CHAR|CLOB|TEXT/i.test(declaredType)) return false;
+          return fallback;
+        };
+
+        padronCedIsNumeric = isNumericAffinity(
+          sampleCedType,
+          declaredCedType,
+          padronIsReadOnlyExternal
+        );
+        padronSecIsNumeric = isNumericAffinity(
+          sampleSecType,
+          declaredSecType,
+          padronIsReadOnlyExternal
+        );
       } else {
         activePadronTable = 'padron2026';
         padronHasAuditCols = true;
         padronIsReadOnlyExternal = false;
+        padronCedIsNumeric = false;
+        padronSecIsNumeric = false;
         await client.execute(`
           CREATE TABLE IF NOT EXISTS "padron2026" (
             numero_ced TEXT PRIMARY KEY,
@@ -965,7 +1102,6 @@ app.get('/api/bootstrap', requireAuth, async (req: AuthedRequest, res: Response)
     const client = await ensureSchema();
     const user = req.staffUser!;
 
-    const depCol = getPadronColExpr('desc_dep');
     const [
       seatRes,
       totalCount,
@@ -978,15 +1114,7 @@ app.get('/api/bootstrap', requireAuth, async (req: AuthedRequest, res: Response)
     ] = await Promise.all([
       client.execute("SELECT data_json FROM seat_parameters WHERE id = 'anr_2027' LIMIT 1"),
       getPadronTotalCount(client),
-      deptNamesCache.length > 0
-        ? Promise.resolve(deptNamesCache)
-        : depCol
-          ? client
-              .execute(
-                `SELECT DISTINCT ${depCol} AS desc_dep FROM "${activePadronTable}" WHERE ${depCol} IS NOT NULL AND TRIM(${depCol}) != '' ORDER BY ${depCol} ASC`
-              )
-              .then((r) => r.rows.map((row) => String(row.desc_dep)))
-          : Promise.resolve([] as string[]),
+      Promise.resolve(deptNamesCache.length > 0 ? deptNamesCache : STATIC_DEPARTAMENTOS),
       client.execute(`SELECT ${padronSelectSql} FROM "${activePadronTable}" LIMIT 50`),
       client.execute('SELECT * FROM candidatures ORDER BY updated_at DESC'),
       client.execute('SELECT * FROM list_versions ORDER BY created_at DESC LIMIT 300'),
@@ -1075,22 +1203,13 @@ app.get('/api/bootstrap', requireAuth, async (req: AuthedRequest, res: Response)
   }
 });
 
-// ---------- Padron2026 Routes (Turso, indexed by numero_ced) ----------
+// ---------- Padron2026 Routes (Turso, indexed by idx_cedula & idx_padron_seccional) ----------
 app.get('/api/padron/stats', requireAuth, async (_req: AuthedRequest, res: Response) => {
   try {
     const client = await ensureSchema();
-    const depCol = getPadronColExpr('desc_dep');
     const [totalCount, deptRows, sampleRes] = await Promise.all([
       getPadronTotalCount(client),
-      deptNamesCache.length > 0
-        ? Promise.resolve(deptNamesCache)
-        : depCol
-          ? client
-              .execute(
-                `SELECT DISTINCT ${depCol} AS desc_dep FROM "${activePadronTable}" WHERE ${depCol} IS NOT NULL AND TRIM(${depCol}) != '' ORDER BY ${depCol} ASC`
-              )
-              .then((r) => r.rows.map((row) => String(row.desc_dep)))
-          : Promise.resolve([] as string[]),
+      Promise.resolve(deptNamesCache.length > 0 ? deptNamesCache : STATIC_DEPARTAMENTOS),
       client.execute(`SELECT ${padronSelectSql} FROM "${activePadronTable}" LIMIT 50`),
     ]);
     res.json({
@@ -1106,36 +1225,23 @@ app.get('/api/padron/stats', requireAuth, async (_req: AuthedRequest, res: Respo
 
 app.get('/api/padron/lookup', requireAuth, async (req: AuthedRequest, res: Response) => {
   try {
-    const raw = String(req.query.numero_ced || req.query.cedula || '').trim();
-    const cleanCed = raw.replace(/[.\s]/g, '');
-    if (!cleanCed || !/^\d+$/.test(cleanCed)) {
+    const client = await ensureSchema();
+    const cedParam = toPadronCedulaParam(
+      String(req.query.numero_ced || req.query.cedula || '')
+    );
+    if (cedParam === null) {
       res.json({ record: null, tableName: activePadronTable });
       return;
     }
 
-    const client = await ensureSchema();
     const cedCol = getPadronColExpr('numero_ced') || '"numero_ced"';
-    const numericCed = Number(cleanCed);
-
-    let result = Number.isSafeInteger(numericCed)
-      ? await client.execute({
-          sql: `SELECT ${padronSelectSql}
-                FROM "${activePadronTable}"
-                WHERE ${cedCol} = ?
-                LIMIT 1`,
-          args: [numericCed],
-        })
-      : { rows: [] as Record<string, unknown>[] };
-
-    if (result.rows.length === 0) {
-      result = await client.execute({
-        sql: `SELECT ${padronSelectSql}
-              FROM "${activePadronTable}"
-              WHERE ${cedCol} = ?
-              LIMIT 1`,
-        args: [cleanCed],
-      });
-    }
+    const result = await client.execute({
+      sql: `SELECT ${padronSelectSql}
+            FROM "${activePadronTable}"
+            WHERE ${cedCol} = ?
+            LIMIT 1`,
+      args: [cedParam],
+    });
 
     res.json({
       record: result.rows[0]
@@ -1150,12 +1256,7 @@ app.get('/api/padron/lookup', requireAuth, async (req: AuthedRequest, res: Respo
 
 app.post('/api/padron/lookup-batch', requireAuth, async (req: AuthedRequest, res: Response) => {
   try {
-    const rawCedulas = Array.isArray(req.body?.cedulas)
-      ? req.body.cedulas
-          .map((c: unknown) => String(c || '').replace(/[.\s]/g, '').trim())
-          .filter((c: string) => /^\d+$/.test(c))
-          .slice(0, 500)
-      : [];
+    const rawCedulas = Array.isArray(req.body?.cedulas) ? req.body.cedulas.slice(0, 500) : [];
     if (rawCedulas.length === 0) {
       res.json({ records: [] });
       return;
@@ -1165,16 +1266,16 @@ app.post('/api/padron/lookup-batch', requireAuth, async (req: AuthedRequest, res
     const cedCol = getPadronColExpr('numero_ced') || '"numero_ced"';
     const lookupTokens: InValue[] = [];
     const seenTokens = new Set<string | number>();
-    for (const cleanCed of rawCedulas) {
-      if (!seenTokens.has(cleanCed)) {
-        seenTokens.add(cleanCed);
-        lookupTokens.push(cleanCed);
+    for (const raw of rawCedulas) {
+      const cedParam = toPadronCedulaParam(String(raw || ''));
+      if (cedParam !== null && !seenTokens.has(cedParam)) {
+        seenTokens.add(cedParam);
+        lookupTokens.push(cedParam);
       }
-      const num = Number(cleanCed);
-      if (Number.isSafeInteger(num) && !seenTokens.has(num)) {
-        seenTokens.add(num);
-        lookupTokens.push(num);
-      }
+    }
+    if (lookupTokens.length === 0) {
+      res.json({ records: [] });
+      return;
     }
 
     const records: ReturnType<typeof mapPadronRow>[] = [];
@@ -1199,15 +1300,16 @@ app.post('/api/padron/lookup-batch', requireAuth, async (req: AuthedRequest, res
 
 app.get('/api/padron/search', requireAuth, async (req: AuthedRequest, res: Response) => {
   try {
-    const q = String(req.query.q || '').trim();
-    const cleanNumeric = q.replace(/[.\s]/g, '');
+    const q = String(req.query.q || '');
     const departamento = String(req.query.departamento || 'TODOS').trim();
     const page = Math.max(1, Number(req.query.page || 1) || 1);
     const pageSize = Math.min(100, Math.max(1, Number(req.query.pageSize || 25) || 25));
-    const offset = (page - 1) * pageSize;
 
-    // Strictly numeric indexed lookup on numero_ced (no text search)
-    if (!cleanNumeric || !/^\d+$/.test(cleanNumeric)) {
+    const client = await ensureSchema();
+    const cedParam = toPadronCedulaParam(q);
+
+    // Strictly numeric indexed lookup on numero_ced (direct = comparison, no full scan)
+    if (cedParam === null || page > 1) {
       res.json({
         total: 0,
         page,
@@ -1218,50 +1320,27 @@ app.get('/api/padron/search', requireAuth, async (req: AuthedRequest, res: Respo
       return;
     }
 
-    const client = await ensureSchema();
     const cedCol = getPadronColExpr('numero_ced') || '"numero_ced"';
-    const depCol = getPadronColExpr('desc_dep');
-    const codDptoCol = getPadronColExpr('cod_dpto');
-
-    const whereParts: string[] = [];
-    const args: InValue[] = [];
-
-    const num = Number(cleanNumeric);
-    if (Number.isSafeInteger(num)) {
-      whereParts.push(`(${cedCol} = ? OR ${cedCol} = ?)`);
-      args.push(num, cleanNumeric);
-    } else {
-      whereParts.push(`${cedCol} = ?`);
-      args.push(cleanNumeric);
-    }
-
-    if (departamento && departamento !== 'TODOS') {
-      if (depCol) {
-        whereParts.push(`LOWER(TRIM(${depCol})) = LOWER(TRIM(?))`);
-        args.push(departamento);
-      } else if (codDptoCol) {
-        const codes = deptCodesByNormName.get(normalizeTextKey(departamento)) || [];
-        if (codes.length > 0) {
-          whereParts.push(`${codDptoCol} IN (${codes.map(() => '?').join(',')})`);
-          args.push(...codes);
-        }
-      }
-    }
-
-    const whereClause = `WHERE ${whereParts.join(' AND ')}`;
     const rowsRes = await client.execute({
       sql: `SELECT ${padronSelectSql}
-            FROM "${activePadronTable}" ${whereClause}
-            LIMIT ? OFFSET ?`,
-      args: [...args, pageSize, offset],
+            FROM "${activePadronTable}"
+            WHERE ${cedCol} = ?
+            LIMIT 1`,
+      args: [cedParam],
     });
 
+    let records = rowsRes.rows.map((r) => mapPadronRow(r as Record<string, unknown>));
+    if (departamento && departamento !== 'TODOS') {
+      const targetDep = normalizeTextKey(departamento);
+      records = records.filter((rec) => normalizeTextKey(rec.desc_dep) === targetDep);
+    }
+
     res.json({
-      total: rowsRes.rows.length,
+      total: records.length,
       page,
       pageSize,
       tableName: activePadronTable,
-      records: rowsRes.rows.map((r) => mapPadronRow(r as Record<string, unknown>)),
+      records,
     });
   } catch (err) {
     handleApiError(res, err, 'Error buscando por índice numérico numero_ced en Turso.');
@@ -1279,33 +1358,49 @@ app.get('/api/padron/eligible', requireAuth, async (req: AuthedRequest, res: Res
     const codDptoCol = getPadronColExpr('cod_dpto');
     const secCol = getPadronColExpr('codigo_sec');
 
+    if (seccional && secCol) {
+      const secParam = toPadronSeccionalParam(seccional);
+      if (secParam === null) {
+        res.json({ records: [] });
+        return;
+      }
+
+      const fetchLimit = departamento ? Math.min(500, limit * 2) : limit;
+      const rowsRes = await client.execute({
+        sql: `SELECT ${padronSelectSql}
+              FROM "${activePadronTable}"
+              WHERE ${secCol} = ?
+              LIMIT ?`,
+        args: [secParam, fetchLimit],
+      });
+
+      let records = rowsRes.rows.map((r) => mapPadronRow(r as Record<string, unknown>));
+      if (departamento) {
+        const targetDep = normalizeTextKey(departamento);
+        const filtered = records.filter((rec) => normalizeTextKey(rec.desc_dep) === targetDep);
+        if (filtered.length > 0) {
+          records = filtered;
+        }
+      }
+      res.json({ records: records.slice(0, limit) });
+      return;
+    }
+
     const whereParts: string[] = [];
     const args: InValue[] = [];
-
     if (departamento) {
-      if (depCol) {
-        whereParts.push(`LOWER(TRIM(${depCol})) = LOWER(TRIM(?))`);
-        args.push(departamento);
-      } else if (codDptoCol) {
+      if (codDptoCol) {
         const codes = deptCodesByNormName.get(normalizeTextKey(departamento)) || [];
         if (codes.length > 0) {
           whereParts.push(`${codDptoCol} IN (${codes.map(() => '?').join(',')})`);
           args.push(...codes);
         }
       }
+      if (whereParts.length === 0 && depCol) {
+        whereParts.push(`${depCol} = ?`);
+        args.push(departamento.trim());
+      }
     }
-     if (seccional && secCol) {
-   const cleanSecStr = /^\d+$/.test(seccional) ? String(Number(seccional)) : seccional;
-   const numericSec = Number(cleanSecStr);
-   if (Number.isSafeInteger(numericSec)) {
-     whereParts.push(`(${secCol} = ? OR ${secCol} = ?)`);
-     args.push(numericSec, cleanSecStr);
-   } else {
-     whereParts.push(`${secCol} = ?`);
-     args.push(cleanSecStr);
-   }
- }
-
 
     const whereClause = whereParts.length > 0 ? `WHERE ${whereParts.join(' AND ')}` : '';
     const rowsRes = await client.execute({
@@ -2355,8 +2450,27 @@ async function startServer() {
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: { middlewareMode: true, hmr: false, ws: false },
       appType: 'spa',
+      plugins: [
+        {
+          name: 'disable-vite-client-hmr-ws',
+          enforce: 'post',
+          transform(code, id) {
+            if (id.replace(/\\/g, '/').endsWith('vite/dist/client/client.mjs')) {
+              return code
+                .replace(
+                  'transport.connect(createHMRHandler(handleMessage));',
+                  '/* HMR WebSocket disabled in middlewareMode */'
+                )
+                .replace(
+                  'setupForwardConsoleHandler(transport, forwardConsole);',
+                  '/* console forward disabled */'
+                );
+            }
+          },
+        },
+      ],
     });
     app.use(vite.middlewares);
   } else {

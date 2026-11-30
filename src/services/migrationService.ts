@@ -1,5 +1,12 @@
 import { deleteApp, getApps, initializeApp } from 'firebase/app';
-import { getAuth, GoogleAuthProvider, signInWithPopup, signOut } from 'firebase/auth';
+import {
+  browserPopupRedirectResolver,
+  GoogleAuthProvider,
+  initializeAuth,
+  inMemoryPersistence,
+  signInWithPopup,
+  signOut,
+} from 'firebase/auth';
 import {
   collection,
   doc,
@@ -306,7 +313,10 @@ export async function connectAndReadSourceFirebase(
   );
 
   try {
-    const sourceAuth = getAuth(sourceApp);
+    const sourceAuth = initializeAuth(sourceApp, {
+      persistence: inMemoryPersistence,
+      popupRedirectResolver: browserPopupRedirectResolver,
+    });
     const provider = new GoogleAuthProvider();
     provider.setCustomParameters({ prompt: 'select_account' });
     const cred = await signInWithPopup(sourceAuth, provider);
