@@ -1294,11 +1294,18 @@ app.get('/api/padron/eligible', requireAuth, async (req: AuthedRequest, res: Res
         }
       }
     }
-    if (seccional && secCol) {
-      const cleanSecNum = /^\d+$/.test(seccional) ? String(Number(seccional)) : seccional;
-      whereParts.push(`(${secCol} = ? OR TRIM(CAST(${secCol} AS TEXT)) = ?)`);
-      args.push(seccional, cleanSecNum);
-    }
+     if (seccional && secCol) {
+   const cleanSecStr = /^\d+$/.test(seccional) ? String(Number(seccional)) : seccional;
+   const numericSec = Number(cleanSecStr);
+   if (Number.isSafeInteger(numericSec)) {
+     whereParts.push(`(${secCol} = ? OR ${secCol} = ?)`);
+     args.push(numericSec, cleanSecStr);
+   } else {
+     whereParts.push(`${secCol} = ?`);
+     args.push(cleanSecStr);
+   }
+ }
+
 
     const whereClause = whereParts.length > 0 ? `WHERE ${whereParts.join(' AND ')}` : '';
     const rowsRes = await client.execute({
