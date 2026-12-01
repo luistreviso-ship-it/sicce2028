@@ -101,6 +101,7 @@ function AppContent() {
   const [authReady, setAuthReady] = useState(false);
   const [currentUser, setCurrentUser] = useState<UserProfile | null>(null);
   const [tursoNotConfigured, setTursoNotConfigured] = useState(false);
+  const [padronError, setPadronError] = useState<string | null>(null);
   const [loginLoading, setLoginLoading] = useState(false);
   const [loginError, setLoginError] = useState<string | null>(null);
 
@@ -143,6 +144,7 @@ function AppContent() {
       if (resolvedSeatParams) setSeatParams(resolvedSeatParams);
 
       setTursoNotConfigured(Boolean(boot.padronStats.tursoNotConfigured));
+      setPadronError(boot.padronStats.errorMessage || null);
       setPadronTotalCount(boot.padronStats.totalCount);
       setPadronCatalog((prev) => mergePadronLists(prev, boot.padronStats.sampleRecords));
       setCandidatures(boot.candidatures);
@@ -583,6 +585,19 @@ function AppContent() {
                 className="px-3 py-1.5 bg-amber-900 text-white text-xs font-semibold rounded-lg hover:bg-amber-800 cursor-pointer whitespace-nowrap"
               >
                 Reintentar Padrón Turso
+              </button>
+            </div>
+          ) : padronError ? (
+            <div className="mb-6 bg-amber-50 border border-amber-200 rounded-xl p-4 text-xs text-amber-900 flex flex-wrap items-center justify-between gap-3">
+              <span>
+                No se pudo conectar con el Padrón 2026 en Turso (solo lectura): {padronError}
+              </span>
+              <button
+                type="button"
+                onClick={() => void refreshCollections()}
+                className="px-3 py-1.5 bg-amber-900 text-white text-xs font-semibold rounded-lg hover:bg-amber-800 cursor-pointer whitespace-nowrap"
+              >
+                Reintentar Conexión
               </button>
             </div>
           ) : (

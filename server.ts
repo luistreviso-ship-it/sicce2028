@@ -20,11 +20,13 @@ function getFirebaseProjectId(): string {
     const id = String(parsed.projectId || '').trim();
     if (id) return id;
   } catch {
-    // Fall back to environment variable when deployed without JSON file in cwd
+    // Fall back to environment variable or configured project ID when deployed without JSON file in cwd
   }
-  return String(
-    process.env.FIREBASE_PROJECT_ID || process.env.VITE_FIREBASE_PROJECT_ID || ''
-  ).trim();
+  return (
+    String(
+      process.env.FIREBASE_PROJECT_ID || process.env.VITE_FIREBASE_PROJECT_ID || ''
+    ).trim() || 'sicce-2028'
+  );
 }
 
 interface AuthedRequest extends Request {
@@ -49,6 +51,9 @@ async function getFirebasePublicCerts(): Promise<Record<string, string>> {
     'https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com'
   );
   if (!resp.ok) {
+    if (Object.keys(cachedCerts).length > 0) {
+      return cachedCerts;
+    }
     throw new Error(`No se pudieron obtener certificados de Firebase Auth (${resp.status}).`);
   }
   const cacheControl = resp.headers.get('cache-control') || '';
@@ -661,7 +666,9 @@ app.get('/api/padron/stats', requireAuth, async (_req: AuthedRequest, res: Respo
 
     const [totalCount, sampleRes] = await Promise.all([
       getPadronTotalCount(client),
-      client.execute(`SELECT ${padronSelectSql} FROM "${activePadronTable}" LIMIT 50`),
+      client
+        .execute(`SELECT ${padronSelectSql} FROM "${activePadronTable}" LIMIT 25`)
+        .catch(() => ({ rows: [] as Record<string, unknown>[] })),
     ]);
     res.json({
       totalCount,

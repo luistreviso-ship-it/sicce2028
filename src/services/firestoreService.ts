@@ -149,6 +149,9 @@ export interface PadronStats {
   sampleRecords: PadronRecord[];
   tableName?: string;
   tursoNotConfigured?: boolean;
+  errorMessage?: string;
+  errorCode?: string;
+  httpStatus?: number;
 }
 
 export interface BootstrapPayload {
@@ -189,7 +192,11 @@ function notifyPadronRecordsDiscovered(records: PadronRecord[]): void {
   }
 }
 
-async function apiRequest<T>(path: string, options: RequestInit = {}): Promise<T> {
+async function apiRequest<T>(
+  path: string,
+  options: RequestInit = {},
+  allowTokenRetry = true
+): Promise<T> {
   const token = auth.currentUser ? await auth.currentUser.getIdToken() : '';
   const headers = new Headers(options.headers || {});
   if (token) {
@@ -203,6 +210,15 @@ async function apiRequest<T>(path: string, options: RequestInit = {}): Promise<T
     ...options,
     headers,
   });
+
+  if (resp.status === 401 && allowTokenRetry && auth.currentUser) {
+    try {
+      await auth.currentUser.getIdToken(true);
+      return await apiRequest<T>(path, options, false);
+    } catch {
+      // Fall through to normal error handling
+    }
+  }
 
   const text = await resp.text();
   let parsed: Record<string, unknown> = {};
@@ -523,6 +539,9 @@ export async function fetchBootstrapData(
       totalCount: 0,
       departments: [],
       sampleRecords: [],
+      errorMessage: err instanceof Error ? err.message : 'Error consultando Turso.',
+      errorCode: err instanceof TursoApiError ? err.code : undefined,
+      httpStatus: err instanceof TursoApiError ? err.status : undefined,
     };
   });
 
