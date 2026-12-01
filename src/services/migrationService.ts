@@ -648,15 +648,15 @@ export async function importBackupToCurrentDatabase(
   // 5. Sync system_directory/global
   onProgress?.({ phase: 'Actualizando directorio de Firebase', completed: 5, total: totalSteps });
   try {
-    await setDoc(doc(db, 'system_directory', 'global'), {
-      id: 'global',
+    await setDoc(doc(db, 'system_directory', 'main'), {
+      id: 'main',
       staffUids: Array.from(new Set([...(dir?.staffUids || []), actor.uid])).slice(0, 50),
       candidatureIds: Array.from(candIds).slice(0, 500),
       invitationIds: Array.from(invIds).slice(0, 200),
       updatedAt: serverTimestamp(),
     });
   } catch (err) {
-    handleFirestoreError(err, OperationType.WRITE, 'system_directory/global');
+    handleFirestoreError(err, OperationType.WRITE, 'system_directory/main');
   }
 
   return {
