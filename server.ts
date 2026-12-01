@@ -2,7 +2,7 @@ import 'dotenv/config';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { createClient, type Client, type InValue } from '@libsql/client';
+import { createClient, type Client, type InValue } from '@libsql/client/http';
 import express, { type NextFunction, type Request, type Response } from 'express';
 
 const PORT = Number(process.env.PORT || 3000);
@@ -329,9 +329,16 @@ async function getPadronTotalCount(client: Client, forceRefresh = false): Promis
   return cachedPadronTotal;
 }
 
+function cleanEnvVar(raw?: string): string {
+  return String(raw || '')
+    .trim()
+    .replace(/^["']|["']$/g, '')
+    .trim();
+}
+
 function getTursoClient(): Client {
-  const url = (process.env.TURSO_DATABASE_URL || '').trim();
-  const authToken = (process.env.TURSO_AUTH_TOKEN || '').trim();
+  const url = cleanEnvVar(process.env.TURSO_DATABASE_URL);
+  const authToken = cleanEnvVar(process.env.TURSO_AUTH_TOKEN);
   if (!url) {
     const err = new Error(
       'Turso no está configurado. Defina TURSO_DATABASE_URL y TURSO_AUTH_TOKEN para consultar el Padrón 2026 (solo lectura).'
@@ -601,7 +608,7 @@ function handleApiError(res: Response, err: unknown, fallback: string) {
 
 // Health check (strictly read-only)
 app.get('/api/health', async (_req: Request, res: Response) => {
-  const tursoConfigured = Boolean((process.env.TURSO_DATABASE_URL || '').trim());
+  const tursoConfigured = Boolean(cleanEnvVar(process.env.TURSO_DATABASE_URL));
   if (!tursoConfigured) {
     res.json({
       ok: true,
