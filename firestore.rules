@@ -243,15 +243,15 @@ service cloud.firestore {
         && data.requiredCandidates is int && data.requiredCandidates >= 1 && data.requiredCandidates <= 2000
         && data.isComplete is bool
         && (
-          (data.isComplete == true && data.totalCandidates == data.requiredCandidates)
+          (data.isComplete == true && data.totalCandidates == data.requiredCandidates && data.reviewStatus in ['PENDIENTE', 'OBSERVADA', 'APROBADA'])
           || (
             data.isComplete == false
-            && data.totalCandidates < data.requiredCandidates
-            && data.reviewStatus == 'OBSERVADA'
+            && data.totalCandidates <= data.requiredCandidates
+            && data.reviewStatus == 'INCOMPLETA'
             && data.reviewComment.size() >= 3
           )
         )
-        && data.reviewStatus in ['PENDIENTE', 'APROBADA', 'OBSERVADA']
+        && data.reviewStatus in ['PENDIENTE', 'INCOMPLETA', 'OBSERVADA', 'APROBADA']
         && data.reviewComment is string && data.reviewComment.size() <= 500
         && data.reviewedByUid is string && data.reviewedByUid.size() <= 128
         && data.versionNumber is int && data.versionNumber >= 1 && data.versionNumber <= 1000
@@ -502,7 +502,7 @@ service cloud.firestore {
         && (
           (incoming().isComplete == true && incoming().reviewStatus == 'PENDIENTE' && incoming().reviewComment == '')
           || (incoming().isComplete == true && incoming().reviewStatus == 'OBSERVADA' && incoming().reviewComment.size() >= 3)
-          || (incoming().isComplete == false && incoming().reviewStatus == 'OBSERVADA' && incoming().reviewComment.size() >= 3)
+          || (incoming().isComplete == false && incoming().reviewStatus == 'INCOMPLETA' && incoming().reviewComment.size() >= 3)
         )
         && incoming().versionNumber == 1
         && incoming().createdAt == request.time
@@ -531,11 +531,11 @@ service cloud.firestore {
             isOperador()
             && canModificacion()
             && existing().createdByUid == request.auth.uid
-            && existing().reviewStatus in ['PENDIENTE', 'OBSERVADA']
+            && existing().reviewStatus in ['PENDIENTE', 'INCOMPLETA', 'OBSERVADA']
             && (
               (incoming().isComplete == true && incoming().reviewStatus == 'PENDIENTE' && (incoming().reviewComment == '' || incoming().reviewComment == existing().reviewComment))
               || (incoming().isComplete == true && incoming().reviewStatus == 'OBSERVADA' && incoming().reviewComment.size() >= 3)
-              || (incoming().isComplete == false && incoming().reviewStatus == 'OBSERVADA' && incoming().reviewComment.size() >= 3)
+              || (incoming().isComplete == false && incoming().reviewStatus == 'INCOMPLETA' && incoming().reviewComment.size() >= 3)
             )
             && incoming().reviewedByUid == existing().reviewedByUid
             && incoming().versionNumber == existing().versionNumber + 1
@@ -550,7 +550,8 @@ service cloud.firestore {
             isRevisor()
             && canModificacion()
             && existing().reviewStatus != 'APROBADA'
-            && incoming().reviewStatus in ['PENDIENTE', 'APROBADA', 'OBSERVADA']
+            && incoming().reviewStatus in ['PENDIENTE', 'INCOMPLETA', 'OBSERVADA', 'APROBADA']
+            && (incoming().reviewStatus != 'APROBADA' || existing().isComplete == true)
             && incoming().reviewedByUid == request.auth.uid
             && incoming().diff(existing()).affectedKeys().hasOnly([
               'reviewStatus', 'reviewComment', 'reviewedByUid', 'fiscalizacion', 'updatedAt'

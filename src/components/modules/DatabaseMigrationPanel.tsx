@@ -50,8 +50,8 @@ export const DatabaseMigrationPanel: React.FC<DatabaseMigrationPanelProps> = ({
     setNotice(null);
     try {
       const backup = await exportCurrentDatabaseBackup(
-        'turso',
-        'padron_anr',
+        'sicce-2028',
+        '(default)',
         setProgress
       );
       const blob = new Blob([JSON.stringify(backup, null, 2)], {
@@ -60,11 +60,11 @@ export const DatabaseMigrationPanel: React.FC<DatabaseMigrationPanelProps> = ({
       const url = URL.createObjectURL(blob);
       const link = document.createElement('a');
       link.href = url;
-      link.download = `SICCE_Respaldo_Turso_${new Date().toISOString().slice(0, 10)}.json`;
+      link.download = `SICCE_Respaldo_Firebase_${new Date().toISOString().slice(0, 10)}.json`;
       link.click();
       URL.revokeObjectURL(url);
       setNotice(
-        `Respaldo descargado: ${backup.padronRecords.length} registros de padrón, ${backup.candidatures.length} candidatura(s) y ${countDocuments(backup)} documento(s).`
+        `Respaldo descargado desde Firebase: ${backup.candidatures.length} candidatura(s), ${countDocuments(backup)} documento(s) y ${backup.userInvitations.length} invitación(es). (Padrón 2026 permanece en Turso solo lectura).`
       );
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'No se pudo exportar el respaldo.');
@@ -136,7 +136,7 @@ export const DatabaseMigrationPanel: React.FC<DatabaseMigrationPanelProps> = ({
         setProgress
       );
       setNotice(
-        `Migración completada en Turso: ${summary.padronCount} registros de padrón, ${summary.candidaturesCount} candidatura(s), ${summary.documentsCount} documento(s), ${summary.versionsCount} versión(es) y ${summary.invitationsCount} usuario(s) pre-autorizado(s).`
+        `Migración completada en Firebase Firestore: ${summary.candidaturesCount} candidatura(s), ${summary.documentsCount} documento(s), ${summary.versionsCount} versión(es) y ${summary.invitationsCount} usuario(s) pre-autorizado(s). (Padrón 2026 en Turso solo lectura).`
       );
       setStagedBackup(null);
       setStagedOriginLabel(null);
@@ -158,9 +158,9 @@ export const DatabaseMigrationPanel: React.FC<DatabaseMigrationPanelProps> = ({
         <div className="flex items-center gap-2.5 text-slate-700">
           <Database className="w-4 h-4 text-[#B91C1C] shrink-0" />
           <span>
-            Destino activo:{' '}
-            <strong className="font-mono text-slate-900">Turso (LibSQL)</strong> · Base{' '}
-            <strong className="font-mono text-slate-900">PadronANR &amp; Candidaturas</strong> ·
+            Escritura activa:{' '}
+            <strong className="font-mono text-slate-900">Firebase Firestore</strong> · Padrón 2026:{' '}
+            <strong className="font-mono text-slate-900">Turso (Solo lectura)</strong> ·
             Administrador: <strong className="font-mono text-slate-900">{currentUser.email}</strong>
           </span>
         </div>
@@ -307,7 +307,7 @@ export const DatabaseMigrationPanel: React.FC<DatabaseMigrationPanelProps> = ({
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div>
               <p className="text-xs font-bold text-amber-950">
-                Datos listos para migrar a Turso
+                Datos listos para migrar a Firebase Firestore (sin modificar Turso)
               </p>
               {stagedOriginLabel && (
                 <p className="text-xs text-amber-900 mt-0.5 font-mono">{stagedOriginLabel}</p>

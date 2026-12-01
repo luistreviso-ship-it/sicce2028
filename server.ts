@@ -27,28 +27,6 @@ function getFirebaseProjectId(): string {
   ).trim();
 }
 
-const BOOTSTRAPPED_ADMIN_EMAILS = new Set([
-  'fcinmobiliariapy@gmail.com',
-  'luistreviso@gmail.com',
-]);
-
-type UserRole = 'admin' | 'operador' | 'revisor';
-
-interface UserPermissions {
-  alta: boolean;
-  baja: boolean;
-  modificacion: boolean;
-}
-
-interface ServerUserProfile {
-  uid: string;
-  email: string;
-  displayName: string;
-  role: UserRole;
-  active: boolean;
-  permissions: UserPermissions;
-}
-
 interface AuthedRequest extends Request {
   authUser?: {
     uid: string;
@@ -56,35 +34,6 @@ interface AuthedRequest extends Request {
     displayName: string;
     emailVerified: boolean;
   };
-  staffUser?: ServerUserProfile;
-}
-
-function getDefaultPermissionsForRole(role: UserRole): UserPermissions {
-  if (role === 'admin') return { alta: true, baja: true, modificacion: true };
-  if (role === 'revisor') return { alta: false, baja: false, modificacion: true };
-  return { alta: true, baja: false, modificacion: true };
-}
-
-function getEffectivePermissions(user: ServerUserProfile): UserPermissions {
-  if (user.role === 'admin') return { alta: true, baja: true, modificacion: true };
-  return user.permissions || getDefaultPermissionsForRole(user.role);
-}
-
-function normalizeInviteId(email: string): string {
-  return email.trim().toLowerCase().replace(/[^a-z0-9_-]/g, '_');
-}
-
-function makeId(prefix: string): string {
-  const rand = crypto.randomBytes(4).toString('hex');
-  return `${prefix}_${Date.now()}_${rand}`;
-}
-
-function sanitizeId(raw: string, fallbackPrefix: string): string {
-  const clean = String(raw || '')
-    .trim()
-    .replace(/[^a-zA-Z0-9_-]/g, '_')
-    .slice(0, 120);
-  return clean || makeId(fallbackPrefix);
 }
 
 // ---------- Firebase ID Token Verification (Google x509 Certs) ----------
@@ -132,7 +81,6 @@ async function verifyFirebaseIdToken(token: string) {
     sub?: string;
     exp?: number;
     iat?: number;
-    auth_time?: number;
     email?: string;
     email_verified?: boolean;
     name?: string;
@@ -185,15 +133,12 @@ async function verifyFirebaseIdToken(token: string) {
   };
 }
 
-// ---------- Turso Client & Schema Initialization ----------
+// ---------- Turso Read-Only Padrón 2026 Client & Schema Discovery ----------
 let tursoClient: Client | null = null;
 let tursoConfiguredUrl = '';
 let schemaPromise: Promise<void> | null = null;
-let activePadronTable = 'padron2026';
-let padronHasAuditCols = true;
-let padronIsReadOnlyExternal = false;
-let padronHasNameIndex = false;
-let padronHasDeptIndex = false;
+let padronTableAvailable = false;
+let activePadronTable = 'padron';
 let padronCedIsNumeric = true;
 let padronSecIsNumeric = true;
 let cachedPadronTotal: number | null = null;
@@ -261,7 +206,7 @@ const ALLOWED_PADRON_TABLES = [
   'afiliados',
 ] as const;
 
-const APP_INTERNAL_TABLES = new Set([
+const NON_PADRON_TABLES = new Set([
   'users',
   'user_invitations',
   'seat_parameters',
@@ -301,10 +246,6 @@ function resolveCanonicalColMap(rawCols: Map<string, string>): Map<string, strin
     }
   }
   if (!resolved.has('numero_ced')) return null;
-  const cUid = rawCols.get('created_by_uid');
-  const cAt = rawCols.get('created_at');
-  if (cUid) resolved.set('created_by_uid', cUid);
-  if (cAt) resolved.set('created_at', cAt);
   return resolved;
 }
 
@@ -345,48 +286,41 @@ function toPadronSeccionalParam(raw: string): string | number | null {
 }
 
 async function getPadronTotalCount(client: Client, forceRefresh = false): Promise<number> {
+  if (!padronTableAvailable) return 0;
   if (!forceRefresh && cachedPadronTotal !== null) {
     return cachedPadronTotal;
   }
 
-  // Avoid SELECT COUNT(*) full table scan on large external padron tables (5M+ rows)
-  if (padronIsReadOnlyExternal || activePadronTable.toLowerCase() === 'padron') {
-    try {
-      const statRes = await client.execute({
-        sql: 'SELECT stat FROM sqlite_stat1 WHERE tbl = ? LIMIT 1',
-        args: [activePadronTable],
-      });
-      const statStr = String(statRes.rows[0]?.stat || '').trim();
-      const firstNum = Number.parseInt(statStr.split(/\s+/)[0] || '', 10);
-      if (Number.isFinite(firstNum) && firstNum > 0) {
-        cachedPadronTotal = firstNum;
-        return cachedPadronTotal;
-      }
-    } catch {
-      // sqlite_stat1 may not exist; fall back to O(1) MAX(rowid) or static total
+  // Strictly avoid SELECT COUNT(*) full table scan on large read-only padron tables
+  try {
+    const statRes = await client.execute({
+      sql: 'SELECT stat FROM sqlite_stat1 WHERE tbl = ? LIMIT 1',
+      args: [activePadronTable],
+    });
+    const statStr = String(statRes.rows[0]?.stat || '').trim();
+    const firstNum = Number.parseInt(statStr.split(/\s+/)[0] || '', 10);
+    if (Number.isFinite(firstNum) && firstNum > 0) {
+      cachedPadronTotal = firstNum;
+      return cachedPadronTotal;
     }
-
-    try {
-      const maxRes = await client.execute(
-        `SELECT COALESCE(MAX(rowid), 0) AS cnt FROM "${activePadronTable}"`
-      );
-      const maxRowId = Number(maxRes.rows[0]?.cnt ?? 0);
-      if (Number.isFinite(maxRowId) && maxRowId > 0) {
-        cachedPadronTotal = maxRowId;
-        return cachedPadronTotal;
-      }
-    } catch {
-      // Table might be WITHOUT ROWID; use static cached value
-    }
-
-    cachedPadronTotal = STATIC_PADRON_TOTAL;
-    return cachedPadronTotal;
+  } catch {
+    // sqlite_stat1 may not exist; fall back to O(1) MAX(rowid) or static total
   }
 
-  const maxRes = await client.execute(
-    `SELECT COALESCE(MAX(rowid), 0) AS cnt FROM "${activePadronTable}"`
-  ).catch(() => null);
-  cachedPadronTotal = Number(maxRes?.rows[0]?.cnt ?? 0);
+  try {
+    const maxRes = await client.execute(
+      `SELECT COALESCE(MAX(rowid), 0) AS cnt FROM "${activePadronTable}"`
+    );
+    const maxRowId = Number(maxRes.rows[0]?.cnt ?? 0);
+    if (Number.isFinite(maxRowId) && maxRowId > 0) {
+      cachedPadronTotal = maxRowId;
+      return cachedPadronTotal;
+    }
+  } catch {
+    // Table might be WITHOUT ROWID; fall back to static total
+  }
+
+  cachedPadronTotal = STATIC_PADRON_TOTAL;
   return cachedPadronTotal;
 }
 
@@ -395,7 +329,7 @@ function getTursoClient(): Client {
   const authToken = (process.env.TURSO_AUTH_TOKEN || '').trim();
   if (!url) {
     const err = new Error(
-      'Turso no está configurado. Defina TURSO_DATABASE_URL y TURSO_AUTH_TOKEN en Settings -> Secrets.'
+      'Turso no está configurado. Defina TURSO_DATABASE_URL y TURSO_AUTH_TOKEN para consultar el Padrón 2026 (solo lectura).'
     ) as Error & { code?: string; statusCode?: number };
     err.code = 'TURSO_NOT_CONFIGURED';
     err.statusCode = 503;
@@ -413,11 +347,11 @@ function getTursoClient(): Client {
   return tursoClient;
 }
 
-async function ensureSchema(): Promise<Client> {
+async function ensurePadronReadOnly(): Promise<Client> {
   const client = getTursoClient();
   if (!schemaPromise) {
     schemaPromise = (async () => {
-      // Detect existing padron2026 / padron tables in Turso
+      // Strictly READ-ONLY discovery of existing padron table and distritos catalog in Turso
       const tablesRes = await client.execute(
         "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
       );
@@ -436,14 +370,13 @@ async function ensureSchema(): Promise<Client> {
       }
       for (const name of existingNames) {
         if (
-          !APP_INTERNAL_TABLES.has(name.toLowerCase()) &&
+          !NON_PADRON_TABLES.has(name.toLowerCase()) &&
           !orderedCandidates.includes(name)
         ) {
           orderedCandidates.push(name);
         }
       }
 
-      // Inspect candidate tables and prefer populated tables (e.g. 5M-row padron over empty padron_anr)
       interface CandidateMeta {
         name: string;
         colMap: Map<string, string>;
@@ -481,11 +414,9 @@ async function ensureSchema(): Promise<Client> {
         validCandidates.find((c) => c.hasRows) || validCandidates[0] || null;
 
       if (chosen) {
+        padronTableAvailable = true;
         activePadronTable = chosen.name;
         padronColMap = chosen.colMap;
-        padronHasAuditCols =
-          chosen.colMap.has('created_by_uid') && chosen.colMap.has('created_at');
-        padronIsReadOnlyExternal = !padronHasAuditCols;
 
         const actualCedCol = chosen.colMap.get('numero_ced');
         const actualSecCol = chosen.colMap.get('codigo_sec');
@@ -510,61 +441,31 @@ async function ensureSchema(): Promise<Client> {
           sampleSecType = String(typeProbe?.rows[0]?.sec_type || '').toLowerCase();
         }
 
-        const isNumericAffinity = (sampleType: string, declaredType: string, fallback: boolean) => {
+        const isNumericAffinity = (sampleType: string, declaredType: string) => {
           if (sampleType === 'integer' || sampleType === 'real') return true;
           if (sampleType === 'text') return false;
           if (/INT|NUM|REAL|DEC/i.test(declaredType)) return true;
           if (/CHAR|CLOB|TEXT/i.test(declaredType)) return false;
-          return fallback;
+          return true;
         };
 
-        padronCedIsNumeric = isNumericAffinity(
-          sampleCedType,
-          declaredCedType,
-          padronIsReadOnlyExternal
-        );
-        padronSecIsNumeric = isNumericAffinity(
-          sampleSecType,
-          declaredSecType,
-          padronIsReadOnlyExternal
-        );
+        padronCedIsNumeric = isNumericAffinity(sampleCedType, declaredCedType);
+        padronSecIsNumeric = isNumericAffinity(sampleSecType, declaredSecType);
+
+        padronSelectSql = PADRON_CANONICAL_FIELDS.map((field) => {
+          const actual = padronColMap.get(field);
+          return actual && isValidSqlIdentifier(actual)
+            ? `"${actual}" AS ${field}`
+            : `'' AS ${field}`;
+        }).join(', ');
       } else {
+        padronTableAvailable = false;
         activePadronTable = 'padron2026';
-        padronHasAuditCols = true;
-        padronIsReadOnlyExternal = false;
-        padronCedIsNumeric = false;
-        padronSecIsNumeric = false;
-        await client.execute(`
-          CREATE TABLE IF NOT EXISTS "padron2026" (
-            numero_ced TEXT PRIMARY KEY,
-            cod_dpto TEXT NOT NULL DEFAULT '00',
-            desc_dep TEXT NOT NULL DEFAULT 'Capital',
-            cod_dist TEXT NOT NULL DEFAULT '001',
-            desc_dis TEXT NOT NULL DEFAULT 'Asunción',
-            codigo_sec TEXT NOT NULL DEFAULT '1',
-            apellido TEXT NOT NULL DEFAULT '',
-            nombre TEXT NOT NULL DEFAULT '',
-            fecha_naci TEXT NOT NULL DEFAULT '1980-01-01',
-            fecha_afil TEXT NOT NULL DEFAULT '2012-09-11',
-            created_by_uid TEXT NOT NULL DEFAULT '',
-            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-          )
-        `);
-        padronColMap = new Map<string, string>([
-          ...PADRON_CANONICAL_FIELDS.map((f) => [f, f] as [string, string]),
-          ['created_by_uid', 'created_by_uid'],
-          ['created_at', 'created_at'],
-        ]);
+        padronColMap = new Map();
+        padronSelectSql = PADRON_CANONICAL_FIELDS.map((f) => `'' AS ${f}`).join(', ');
       }
 
-      padronSelectSql = PADRON_CANONICAL_FIELDS.map((field) => {
-        const actual = padronColMap.get(field);
-        return actual && isValidSqlIdentifier(actual)
-          ? `"${actual}" AS ${field}`
-          : `'' AS ${field}`;
-      }).join(', ');
-
-      // Load optional distritos lookup table (e.g. 250 rows in padron2026)
+      // Load optional distritos lookup table (read-only)
       distritoByKey = new Map();
       deptNamesCache = [];
       deptCodesByNormName = new Map();
@@ -596,181 +497,11 @@ async function ensureSchema(): Promise<Client> {
         deptNamesCache.sort((a, b) => a.localeCompare(b, 'es'));
       }
 
-      // Inspect existing indexes; never trigger heavy CREATE INDEX on large external tables
-      const actualCedName = (padronColMap.get('numero_ced') || 'numero_ced').toLowerCase();
-      const actualApName = (padronColMap.get('apellido') || '').toLowerCase();
-      const actualDepName = (padronColMap.get('desc_dep') || '').toLowerCase();
-      let hasCedIndex = false;
-      padronHasNameIndex = false;
-      padronHasDeptIndex = false;
-      try {
-        const idxList = await client.execute(`PRAGMA index_list("${activePadronTable}")`);
-        for (const idx of idxList.rows) {
-          const idxName = String(idx.name || '').trim();
-          if (!idxName || !isValidSqlIdentifier(idxName)) continue;
-          const idxInfo = await client.execute(`PRAGMA index_info("${idxName}")`);
-          const firstCol = String(idxInfo.rows[0]?.name || '').toLowerCase();
-          if (firstCol === actualCedName) hasCedIndex = true;
-          if (actualApName && firstCol === actualApName) padronHasNameIndex = true;
-          if (actualDepName && firstCol === actualDepName) padronHasDeptIndex = true;
-        }
-      } catch {
-        // Ignore PRAGMA index_list errors
+      if (padronTableAvailable) {
+        await getPadronTotalCount(client, true);
+      } else {
+        cachedPadronTotal = 0;
       }
-
-      if (!chosen) {
-        const cedCol = getPadronColExpr('numero_ced');
-        if (cedCol && !hasCedIndex) {
-          await client.execute(
-            `CREATE INDEX IF NOT EXISTS idx_padron_numero_ced ON "${activePadronTable}"(${cedCol})`
-          );
-        }
-        const apCol = getPadronColExpr('apellido');
-        const nomCol = getPadronColExpr('nombre');
-        if (apCol && nomCol) {
-          await client.execute(
-            `CREATE INDEX IF NOT EXISTS idx_padron_apellido_nombre ON "${activePadronTable}"(${apCol}, ${nomCol})`
-          );
-          padronHasNameIndex = true;
-        }
-        const depCol = getPadronColExpr('desc_dep');
-        if (depCol) {
-          await client.execute(
-            `CREATE INDEX IF NOT EXISTS idx_padron_desc_dep ON "${activePadronTable}"(${depCol})`
-          );
-          padronHasDeptIndex = true;
-        }
-      }
-
-      await getPadronTotalCount(client, true);
-
-      await client.execute(`
-        CREATE TABLE IF NOT EXISTS users (
-          uid TEXT PRIMARY KEY,
-          email TEXT NOT NULL,
-          display_name TEXT NOT NULL,
-          role TEXT NOT NULL,
-          active INTEGER NOT NULL DEFAULT 1,
-          permissions_json TEXT NOT NULL,
-          created_at TEXT NOT NULL,
-          updated_at TEXT NOT NULL
-        )
-      `);
-
-      await client.execute(`
-        CREATE TABLE IF NOT EXISTS user_invitations (
-          id TEXT PRIMARY KEY,
-          email TEXT NOT NULL,
-          display_name TEXT NOT NULL,
-          role TEXT NOT NULL,
-          permissions_json TEXT NOT NULL,
-          active INTEGER NOT NULL DEFAULT 1,
-          created_by_uid TEXT NOT NULL,
-          created_at TEXT NOT NULL,
-          updated_at TEXT NOT NULL
-        )
-      `);
-
-      await client.execute(`
-        CREATE TABLE IF NOT EXISTS seat_parameters (
-          id TEXT PRIMARY KEY,
-          data_json TEXT NOT NULL,
-          updated_by_uid TEXT NOT NULL,
-          updated_at TEXT NOT NULL
-        )
-      `);
-
-      await client.execute(`
-        CREATE TABLE IF NOT EXISTS candidatures (
-          id TEXT PRIMARY KEY,
-          module_type TEXT NOT NULL,
-          title TEXT NOT NULL,
-          movement_name TEXT NOT NULL,
-          list_number TEXT NOT NULL,
-          departamento TEXT NOT NULL DEFAULT '',
-          seccional TEXT NOT NULL DEFAULT '',
-          sublists_json TEXT NOT NULL,
-          total_candidates INTEGER NOT NULL,
-          required_candidates INTEGER NOT NULL,
-          is_complete INTEGER NOT NULL,
-          review_status TEXT NOT NULL,
-          review_comment TEXT NOT NULL DEFAULT '',
-          reviewed_by_uid TEXT NOT NULL DEFAULT '',
-          version_number INTEGER NOT NULL DEFAULT 1,
-          fiscalizacion_json TEXT,
-          created_by_uid TEXT NOT NULL,
-          created_by_name TEXT NOT NULL,
-          authorized_uids_json TEXT NOT NULL,
-          created_at TEXT NOT NULL,
-          updated_at TEXT NOT NULL
-        )
-      `);
-
-      await client.execute(`
-        UPDATE candidatures
-        SET review_status = 'INCOMPLETA'
-        WHERE is_complete = 0 AND review_status IN ('OBSERVADA', 'PENDIENTE')
-      `);
-
-      await client.execute(`
-        CREATE TABLE IF NOT EXISTS candidature_documents (
-          id TEXT PRIMARY KEY,
-          candidature_id TEXT NOT NULL,
-          doc_type TEXT NOT NULL,
-          file_name TEXT NOT NULL,
-          mime_type TEXT NOT NULL,
-          size_bytes INTEGER NOT NULL,
-          data_url TEXT NOT NULL,
-          uploaded_by_uid TEXT NOT NULL,
-          uploaded_by_name TEXT NOT NULL,
-          authorized_uids_json TEXT NOT NULL,
-          created_at TEXT NOT NULL
-        )
-      `);
-
-      await client.execute(`
-        CREATE TABLE IF NOT EXISTS list_versions (
-          id TEXT PRIMARY KEY,
-          candidature_id TEXT NOT NULL,
-          module_type TEXT NOT NULL,
-          title TEXT NOT NULL,
-          version_number INTEGER NOT NULL,
-          change_note TEXT NOT NULL,
-          snapshot_sublists_json TEXT NOT NULL,
-          total_candidates INTEGER NOT NULL,
-          created_by_uid TEXT NOT NULL,
-          created_by_name TEXT NOT NULL,
-          authorized_uids_json TEXT NOT NULL,
-          created_at TEXT NOT NULL
-        )
-      `);
-
-      await client.execute(`
-        CREATE TABLE IF NOT EXISTS audit_logs (
-          id TEXT PRIMARY KEY,
-          action TEXT NOT NULL,
-          entity_type TEXT NOT NULL,
-          entity_id TEXT NOT NULL,
-          summary TEXT NOT NULL,
-          actor_uid TEXT NOT NULL,
-          actor_name TEXT NOT NULL,
-          actor_role TEXT NOT NULL,
-          authorized_uids_json TEXT NOT NULL,
-          created_at TEXT NOT NULL
-        )
-      `);
-
-      await client.execute(`
-        CREATE TABLE IF NOT EXISTS notifications (
-          id TEXT PRIMARY KEY,
-          target_uid TEXT NOT NULL,
-          title TEXT NOT NULL,
-          message TEXT NOT NULL,
-          category TEXT NOT NULL,
-          read INTEGER NOT NULL DEFAULT 0,
-          created_at TEXT NOT NULL
-        )
-      `);
     })().catch((err) => {
       schemaPromise = null;
       throw err;
@@ -818,213 +549,9 @@ function mapPadronRow(r: Record<string, unknown>) {
   };
 }
 
-function mapUserRow(r: Record<string, unknown>): ServerUserProfile {
-  const roleRaw = String(r.role || 'operador');
-  const role: UserRole =
-    roleRaw === 'admin' || roleRaw === 'revisor' ? roleRaw : 'operador';
-  let permissions = getDefaultPermissionsForRole(role);
-  try {
-    if (typeof r.permissions_json === 'string') {
-      const parsed = JSON.parse(r.permissions_json) as Partial<UserPermissions>;
-      permissions = {
-        alta: Boolean(parsed.alta),
-        baja: Boolean(parsed.baja),
-        modificacion: Boolean(parsed.modificacion),
-      };
-    }
-  } catch {
-    // Fallback to role defaults
-  }
-  return {
-    uid: String(r.uid),
-    email: String(r.email),
-    displayName: String(r.display_name),
-    role,
-    active: Number(r.active ?? 1) === 1,
-    permissions: role === 'admin' ? getDefaultPermissionsForRole('admin') : permissions,
-  };
-}
-
-function mapCandidatureRow(r: Record<string, unknown>) {
-  return {
-    id: String(r.id),
-    moduleType: String(r.module_type),
-    title: String(r.title),
-    movementName: String(r.movement_name),
-    listNumber: String(r.list_number),
-    departamento: String(r.departamento || ''),
-    seccional: String(r.seccional || ''),
-    sublists: JSON.parse(String(r.sublists_json || '[]')),
-    totalCandidates: Number(r.total_candidates || 0),
-    requiredCandidates: Number(r.required_candidates || 0),
-    isComplete: Number(r.is_complete || 0) === 1,
-    reviewStatus: String(r.review_status || 'PENDIENTE'),
-    reviewComment: String(r.review_comment || ''),
-    reviewedByUid: String(r.reviewed_by_uid || ''),
-    versionNumber: Number(r.version_number || 1),
-    fiscalizacion:
-      typeof r.fiscalizacion_json === 'string' && r.fiscalizacion_json
-        ? JSON.parse(r.fiscalizacion_json)
-        : undefined,
-    createdByUid: String(r.created_by_uid),
-    createdByName: String(r.created_by_name),
-    authorizedUids: JSON.parse(String(r.authorized_uids_json || '[]')),
-    createdAt: String(r.created_at || ''),
-    updatedAt: String(r.updated_at || ''),
-  };
-}
-
-async function ensureServerUserProfile(
-  client: Client,
-  authUser: { uid: string; email: string; displayName: string }
-): Promise<ServerUserProfile> {
-  const nowIso = new Date().toISOString();
-  const isBootAdmin = BOOTSTRAPPED_ADMIN_EMAILS.has(authUser.email.toLowerCase());
-
-  const existingRes = await client.execute({
-    sql: 'SELECT * FROM users WHERE uid = ? LIMIT 1',
-    args: [authUser.uid],
-  });
-
-  if (existingRes.rows.length === 0) {
-    const inviteId = normalizeInviteId(authUser.email);
-    const invRes = await client.execute({
-      sql: 'SELECT * FROM user_invitations WHERE id = ? OR LOWER(email) = LOWER(?) LIMIT 1',
-      args: [inviteId, authUser.email],
-    });
-    const inv = invRes.rows[0] as Record<string, unknown> | undefined;
-
-    const assignedRole: UserRole = isBootAdmin
-      ? 'admin'
-      : inv && (inv.role === 'admin' || inv.role === 'revisor' || inv.role === 'operador')
-        ? (inv.role as UserRole)
-        : 'operador';
-    const assignedActive = isBootAdmin
-      ? true
-      : inv
-        ? Number(inv.active ?? 1) === 1
-        : true;
-    let assignedPerms = getDefaultPermissionsForRole(assignedRole);
-    if (!isBootAdmin && inv && typeof inv.permissions_json === 'string') {
-      try {
-        const p = JSON.parse(inv.permissions_json) as Partial<UserPermissions>;
-        assignedPerms = {
-          alta: Boolean(p.alta),
-          baja: Boolean(p.baja),
-          modificacion: Boolean(p.modificacion),
-        };
-      } catch {
-        // Keep role defaults
-      }
-    }
-
-    const displayName = (
-      (inv && typeof inv.display_name === 'string' && inv.display_name) ||
-      authUser.displayName ||
-      authUser.email
-    ).slice(0, 120);
-
-    await client.execute({
-      sql: `INSERT INTO users (uid, email, display_name, role, active, permissions_json, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-      args: [
-        authUser.uid,
-        authUser.email,
-        displayName,
-        assignedRole,
-        assignedActive ? 1 : 0,
-        JSON.stringify(assignedPerms),
-        nowIso,
-        nowIso,
-      ],
-    });
-
-    return {
-      uid: authUser.uid,
-      email: authUser.email,
-      displayName,
-      role: assignedRole,
-      active: assignedActive,
-      permissions: assignedPerms,
-    };
-  }
-
-  let profile = mapUserRow(existingRes.rows[0] as Record<string, unknown>);
-  if (isBootAdmin && (profile.role !== 'admin' || !profile.active)) {
-    const adminPerms = getDefaultPermissionsForRole('admin');
-    await client.execute({
-      sql: `UPDATE users SET role = 'admin', active = 1, permissions_json = ?, updated_at = ? WHERE uid = ?`,
-      args: [JSON.stringify(adminPerms), nowIso, authUser.uid],
-    });
-    profile = {
-      ...profile,
-      role: 'admin',
-      active: true,
-      permissions: adminPerms,
-    };
-  } else if (authUser.displayName && authUser.displayName !== profile.displayName) {
-    await client.execute({
-      sql: 'UPDATE users SET display_name = ?, updated_at = ? WHERE uid = ?',
-      args: [authUser.displayName.slice(0, 120), nowIso, authUser.uid],
-    });
-    profile.displayName = authUser.displayName.slice(0, 120);
-  }
-  return profile;
-}
-
-async function getAllStaffUids(client: Client): Promise<string[]> {
-  const res = await client.execute('SELECT uid FROM users WHERE active = 1');
-  return res.rows.map((r) => String(r.uid)).slice(0, 100);
-}
-
-async function writeAuditLog(
-  client: Client,
-  actor: ServerUserProfile,
-  action: string,
-  entityType: string,
-  entityId: string,
-  summary: string
-) {
-  const staffUids = await getAllStaffUids(client);
-  await client.execute({
-    sql: `INSERT INTO audit_logs (id, action, entity_type, entity_id, summary, actor_uid, actor_name, actor_role, authorized_uids_json, created_at)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    args: [
-      makeId('log'),
-      action.slice(0, 64),
-      entityType.slice(0, 64),
-      entityId.slice(0, 128),
-      summary.slice(0, 400),
-      actor.uid,
-      actor.displayName.slice(0, 120),
-      actor.role,
-      JSON.stringify(staffUids.length > 0 ? staffUids : [actor.uid]),
-      new Date().toISOString(),
-    ],
-  });
-}
-
-async function createNotificationsForStaff(
-  client: Client,
-  targetUids: string[],
-  title: string,
-  message: string,
-  category: 'CONFIRMACION' | 'REVISION' | 'VENCIMIENTO' | 'SISTEMA'
-) {
-  const unique = Array.from(new Set(targetUids)).filter(Boolean).slice(0, 30);
-  const nowIso = new Date().toISOString();
-  for (const uid of unique) {
-    await client.execute({
-      sql: `INSERT INTO notifications (id, target_uid, title, message, category, read, created_at)
-            VALUES (?, ?, ?, ?, ?, 0, ?)`,
-      args: [makeId('notif'), uid, title.slice(0, 140), message.slice(0, 400), category, nowIso],
-    });
-  }
-}
-
-// ---------- Express App & Auth Middleware ----------
+// ---------- Express App & Stateless Auth Middleware ----------
 const app = express();
-app.use(express.json({ limit: '15mb' }));
+app.use(express.json({ limit: '1mb' }));
 
 async function requireAuth(req: AuthedRequest, res: Response, next: NextFunction) {
   try {
@@ -1038,23 +565,13 @@ async function requireAuth(req: AuthedRequest, res: Response, next: NextFunction
       res.status(401).json({ error: 'Token vacío.' });
       return;
     }
-    const verified = await verifyFirebaseIdToken(token);
-    req.authUser = verified;
-    const client = await ensureSchema();
-    const staffUser = await ensureServerUserProfile(client, verified);
-    if (!staffUser.active) {
-      res.status(403).json({
-        error: 'Cuenta suspendida. Contacte con el Administrador del sistema.',
-      });
-      return;
-    }
-    req.staffUser = staffUser;
+    req.authUser = await verifyFirebaseIdToken(token);
     next();
   } catch (err) {
     const typed = err as Error & { code?: string; statusCode?: number };
     const status = typed.statusCode || 401;
     res.status(status).json({
-      code: typed.code || 'AUTH_OR_DB_ERROR',
+      code: typed.code || 'AUTH_ERROR',
       error: typed.message || 'No autorizado.',
     });
   }
@@ -1070,155 +587,58 @@ function handleApiError(res: Response, err: unknown, fallback: string) {
   });
 }
 
-// Health check
+// Health check (strictly read-only)
 app.get('/api/health', async (_req: Request, res: Response) => {
   const tursoConfigured = Boolean((process.env.TURSO_DATABASE_URL || '').trim());
   if (!tursoConfigured) {
     res.json({
       ok: true,
+      mode: 'hybrid-firebase-write-turso-padron-readonly',
       tursoConfigured: false,
       projectId: getFirebaseProjectId(),
     });
     return;
   }
   try {
-    const client = await ensureSchema();
+    const client = await ensurePadronReadOnly();
     const totalCount = await getPadronTotalCount(client);
     res.json({
       ok: true,
+      mode: 'hybrid-firebase-write-turso-padron-readonly',
       tursoConfigured: true,
+      padronReadOnly: true,
+      padronAvailable: padronTableAvailable,
       projectId: getFirebaseProjectId(),
       padronTable: activePadronTable,
       padronCount: totalCount,
     });
   } catch (err) {
-    handleApiError(res, err, 'Error verificando conexión con Turso.');
+    handleApiError(res, err, 'Error verificando conexión de solo lectura con Turso.');
   }
 });
 
-// Session bootstrap
-app.post('/api/auth/session', requireAuth, async (req: AuthedRequest, res: Response) => {
-  res.json({ user: req.staffUser });
-});
-
-app.get('/api/bootstrap', requireAuth, async (req: AuthedRequest, res: Response) => {
-  try {
-    const client = await ensureSchema();
-    const user = req.staffUser!;
-
-    const [
-      seatRes,
-      totalCount,
-      deptRows,
-      sampleRes,
-      candRes,
-      verRes,
-      auditRes,
-      notifRes,
-    ] = await Promise.all([
-      client.execute("SELECT data_json FROM seat_parameters WHERE id = 'anr_2027' LIMIT 1"),
-      getPadronTotalCount(client),
-      Promise.resolve(deptNamesCache.length > 0 ? deptNamesCache : STATIC_DEPARTAMENTOS),
-      client.execute(`SELECT ${padronSelectSql} FROM "${activePadronTable}" LIMIT 50`),
-      client.execute('SELECT * FROM candidatures ORDER BY updated_at DESC'),
-      client.execute('SELECT * FROM list_versions ORDER BY created_at DESC LIMIT 300'),
-      client.execute('SELECT * FROM audit_logs ORDER BY created_at DESC LIMIT 300'),
-      client.execute({
-        sql: 'SELECT * FROM notifications WHERE target_uid = ? ORDER BY created_at DESC LIMIT 100',
-        args: [user.uid],
-      }),
-    ]);
-
-    const seatParams =
-      seatRes.rows[0]?.data_json
-        ? JSON.parse(String(seatRes.rows[0].data_json))
-        : null;
-
-    let staffProfiles: ServerUserProfile[] = [];
-    let userInvitations: unknown[] = [];
-    if (user.role === 'admin') {
-      const [uRes, iRes] = await Promise.all([
-        client.execute('SELECT * FROM users ORDER BY email ASC'),
-        client.execute('SELECT * FROM user_invitations ORDER BY email ASC'),
-      ]);
-      staffProfiles = uRes.rows.map((r) => mapUserRow(r as Record<string, unknown>));
-      userInvitations = iRes.rows.map((r) => ({
-        id: String(r.id),
-        email: String(r.email),
-        displayName: String(r.display_name),
-        role: String(r.role),
-        permissions: JSON.parse(String(r.permissions_json || '{}')),
-        active: Number(r.active ?? 1) === 1,
-        createdByUid: String(r.created_by_uid || ''),
-        createdAt: String(r.created_at || ''),
-        updatedAt: String(r.updated_at || ''),
-      }));
-    }
-
-    res.json({
-      seatParams,
-      padronStats: {
-        totalCount,
-        departments: deptRows,
-        sampleRecords: sampleRes.rows.map((r) => mapPadronRow(r as Record<string, unknown>)),
-        tableName: activePadronTable,
-      },
-      candidatures: candRes.rows.map((r) => mapCandidatureRow(r as Record<string, unknown>)),
-      listVersions: verRes.rows.map((r) => ({
-        id: String(r.id),
-        candidatureId: String(r.candidature_id),
-        moduleType: String(r.module_type),
-        title: String(r.title),
-        versionNumber: Number(r.version_number || 1),
-        changeNote: String(r.change_note || ''),
-        snapshotSublists: JSON.parse(String(r.snapshot_sublists_json || '[]')),
-        totalCandidates: Number(r.total_candidates || 0),
-        createdByUid: String(r.created_by_uid),
-        createdByName: String(r.created_by_name),
-        authorizedUids: JSON.parse(String(r.authorized_uids_json || '[]')),
-        createdAt: String(r.created_at || ''),
-      })),
-      auditLogs: auditRes.rows.map((r) => ({
-        id: String(r.id),
-        action: String(r.action),
-        entityType: String(r.entity_type),
-        entityId: String(r.entity_id),
-        summary: String(r.summary),
-        actorUid: String(r.actor_uid),
-        actorName: String(r.actor_name),
-        actorRole: String(r.actor_role),
-        authorizedUids: JSON.parse(String(r.authorized_uids_json || '[]')),
-        createdAt: String(r.created_at || ''),
-      })),
-      notifications: notifRes.rows.map((r) => ({
-        id: String(r.id),
-        targetUid: String(r.target_uid),
-        title: String(r.title),
-        message: String(r.message),
-        category: String(r.category),
-        read: Number(r.read || 0) === 1,
-        createdAt: String(r.created_at || ''),
-      })),
-      staffProfiles,
-      userInvitations,
-    });
-  } catch (err) {
-    handleApiError(res, err, 'Error cargando datos iniciales desde Turso.');
-  }
-});
-
-// ---------- Padron2026 Routes (Turso, indexed by idx_cedula & idx_padron_seccional) ----------
+// ---------- Padron 2026 Read-Only Routes (Turso, indexed by idx_cedula & idx_padron_seccional) ----------
 app.get('/api/padron/stats', requireAuth, async (_req: AuthedRequest, res: Response) => {
   try {
-    const client = await ensureSchema();
-    const [totalCount, deptRows, sampleRes] = await Promise.all([
+    const client = await ensurePadronReadOnly();
+    const departments = deptNamesCache.length > 0 ? deptNamesCache : STATIC_DEPARTAMENTOS;
+    if (!padronTableAvailable) {
+      res.json({
+        totalCount: 0,
+        departments,
+        sampleRecords: [],
+        tableName: activePadronTable,
+      });
+      return;
+    }
+
+    const [totalCount, sampleRes] = await Promise.all([
       getPadronTotalCount(client),
-      Promise.resolve(deptNamesCache.length > 0 ? deptNamesCache : STATIC_DEPARTAMENTOS),
       client.execute(`SELECT ${padronSelectSql} FROM "${activePadronTable}" LIMIT 50`),
     ]);
     res.json({
       totalCount,
-      departments: deptRows,
+      departments,
       sampleRecords: sampleRes.rows.map((r) => mapPadronRow(r as Record<string, unknown>)),
       tableName: activePadronTable,
     });
@@ -1229,7 +649,12 @@ app.get('/api/padron/stats', requireAuth, async (_req: AuthedRequest, res: Respo
 
 app.get('/api/padron/lookup', requireAuth, async (req: AuthedRequest, res: Response) => {
   try {
-    const client = await ensureSchema();
+    const client = await ensurePadronReadOnly();
+    if (!padronTableAvailable) {
+      res.json({ record: null, tableName: activePadronTable });
+      return;
+    }
+
     const cedParam = toPadronCedulaParam(
       String(req.query.numero_ced || req.query.cedula || '')
     );
@@ -1254,7 +679,7 @@ app.get('/api/padron/lookup', requireAuth, async (req: AuthedRequest, res: Respo
       tableName: activePadronTable,
     });
   } catch (err) {
-    handleApiError(res, err, 'Error buscando por índice numérico numero_ced en Turso.');
+    handleApiError(res, err, 'Error buscando por índice de cédula en Turso.');
   }
 });
 
@@ -1266,7 +691,12 @@ app.post('/api/padron/lookup-batch', requireAuth, async (req: AuthedRequest, res
       return;
     }
 
-    const client = await ensureSchema();
+    const client = await ensurePadronReadOnly();
+    if (!padronTableAvailable) {
+      res.json({ records: [] });
+      return;
+    }
+
     const cedCol = getPadronColExpr('numero_ced') || '"numero_ced"';
     const lookupTokens: InValue[] = [];
     const seenTokens = new Set<string | number>();
@@ -1298,7 +728,7 @@ app.post('/api/padron/lookup-batch', requireAuth, async (req: AuthedRequest, res
     }
     res.json({ records });
   } catch (err) {
-    handleApiError(res, err, 'Error consultando lote de numero_ced en Turso.');
+    handleApiError(res, err, 'Error consultando lote de cédulas en Turso.');
   }
 });
 
@@ -1309,11 +739,11 @@ app.get('/api/padron/search', requireAuth, async (req: AuthedRequest, res: Respo
     const page = Math.max(1, Number(req.query.page || 1) || 1);
     const pageSize = Math.min(100, Math.max(1, Number(req.query.pageSize || 25) || 25));
 
-    const client = await ensureSchema();
+    const client = await ensurePadronReadOnly();
     const cedParam = toPadronCedulaParam(q);
 
-    // Strictly numeric indexed lookup on numero_ced (direct = comparison, no full scan)
-    if (cedParam === null || page > 1) {
+    // Strictly indexed lookup on numero_ced (direct = comparison, no full table scan)
+    if (!padronTableAvailable || cedParam === null || page > 1) {
       res.json({
         total: 0,
         page,
@@ -1347,7 +777,7 @@ app.get('/api/padron/search', requireAuth, async (req: AuthedRequest, res: Respo
       records,
     });
   } catch (err) {
-    handleApiError(res, err, 'Error buscando por índice numérico numero_ced en Turso.');
+    handleApiError(res, err, 'Error buscando por índice de cédula en Turso.');
   }
 });
 
@@ -1357,7 +787,12 @@ app.get('/api/padron/eligible', requireAuth, async (req: AuthedRequest, res: Res
     const seccional = String(req.query.seccional || '').trim();
     const limit = Math.min(250, Math.max(1, Number(req.query.limit || 100) || 100));
 
-    const client = await ensureSchema();
+    const client = await ensurePadronReadOnly();
+    if (!padronTableAvailable) {
+      res.json({ records: [] });
+      return;
+    }
+
     const depCol = getPadronColExpr('desc_dep');
     const codDptoCol = getPadronColExpr('cod_dpto');
     const secCol = getPadronColExpr('codigo_sec');
@@ -1421,1032 +856,10 @@ app.get('/api/padron/eligible', requireAuth, async (req: AuthedRequest, res: Res
   }
 });
 
-// ---------- Seat Parameters Routes ----------
-app.put('/api/seat-parameters', requireAuth, async (req: AuthedRequest, res: Response) => {
-  try {
-    const actor = req.staffUser!;
-    if (actor.role !== 'admin') {
-      res.status(403).json({ error: 'Solo un Administrador puede editar parámetros.' });
-      return;
-    }
-    const params = req.body?.seatParams;
-    if (!params || typeof params !== 'object') {
-      res.status(400).json({ error: 'Parámetros inválidos.' });
-      return;
-    }
-    const client = await ensureSchema();
-    const nowIso = new Date().toISOString();
-    const payload = { ...params, id: 'anr_2027', updatedByUid: actor.uid, updatedAt: nowIso };
-    await client.execute({
-      sql: `INSERT OR REPLACE INTO seat_parameters (id, data_json, updated_by_uid, updated_at)
-            VALUES ('anr_2027', ?, ?, ?)`,
-      args: [JSON.stringify(payload), actor.uid, nowIso],
-    });
-    await writeAuditLog(
-      client,
-      actor,
-      'UPDATE_SEAT_PARAMETERS',
-      'seat_parameters',
-      'anr_2027',
-      'Actualización de parámetros de escaños y plazos electorales en Turso.'
-    );
-    res.json({ seatParams: payload });
-  } catch (err) {
-    handleApiError(res, err, 'Error guardando parámetros en Turso.');
-  }
-});
-
-// ---------- Candidatures & Subcollections (Turso) ----------
-app.post('/api/candidatures', requireAuth, async (req: AuthedRequest, res: Response) => {
-  try {
-    const actor = req.staffUser!;
-    const perms = getEffectivePermissions(actor);
-    const body = (req.body || {}) as Record<string, unknown>;
-    const existingId = typeof body.existingId === 'string' && body.existingId.trim() ? body.existingId.trim() : null;
-    const isUpdate = Boolean(existingId);
-
-    if (isUpdate && !perms.modificacion && actor.role !== 'admin') {
-      res.status(403).json({ error: 'Su usuario no posee permiso de Modificación.' });
-      return;
-    }
-    if (!isUpdate && !perms.alta && actor.role !== 'admin') {
-      res.status(403).json({ error: 'Su usuario no posee permiso de Alta.' });
-      return;
-    }
-
-    const client = await ensureSchema();
-    const nowIso = new Date().toISOString();
-    const candId = existingId ? sanitizeId(existingId, 'cand') : makeId('cand');
-
-    const sublists = Array.isArray(body.sublists) ? body.sublists : [];
-    const totalCandidates = Number(body.totalCandidates || 0);
-    const requiredCandidates = Number(body.requiredCandidates || 0);
-    const isComplete = Boolean(body.isComplete);
-    const hasObservations = Boolean(body.hasObservations);
-    const manualObs = String(body.observationNote || '').trim();
-
-    if (sublists.length === 0 || totalCandidates < 1 || requiredCandidates < 1) {
-      res.status(400).json({ error: 'La candidatura debe contener al menos un candidato válido.' });
-      return;
-    }
-
-    let reviewStatus: 'PENDIENTE' | 'INCOMPLETA' | 'OBSERVADA' = 'PENDIENTE';
-    let reviewComment = '';
-    if (!isComplete) {
-      reviewStatus = 'INCOMPLETA';
-      const defaultIncomplete = `Candidatura incompleta (${totalCandidates}/${requiredCandidates} cargos cubiertos).`;
-      reviewComment = (manualObs || defaultIncomplete).slice(0, 500);
-    } else if (hasObservations) {
-      reviewStatus = 'OBSERVADA';
-      reviewComment = (
-        manualObs || 'Candidatura con observaciones registradas en la carga.'
-      ).slice(0, 500);
-    }
-
-    const movementName = String(
-      body.movementName || 'Colorado Añeteté - Arnoldo Wiens Presidente 2028'
-    ).slice(0, 120);
-    const title = String(body.title || 'Candidatura').slice(0, 180);
-    const moduleType = String(body.moduleType || 'NACIONAL_PRESIDENCIA');
-    const listNumber = String(body.listNumber || '1').slice(0, 20);
-    const departamento = String(body.departamento || '').slice(0, 60);
-    const seccional = String(body.seccional || '').slice(0, 80);
-    const changeNote = String(body.changeNote || (isUpdate ? 'Actualización de lista' : 'Carga inicial de lista')).slice(0, 300);
-
-    const staffUids = await getAllStaffUids(client);
-    let versionNumber = 1;
-    let createdByUid = actor.uid;
-    let createdByName = actor.displayName;
-    let createdAt = nowIso;
-    let reviewedByUid = '';
-    let fiscalizacionJson: string | null = null;
-
-    if (isUpdate) {
-      const prevRes = await client.execute({
-        sql: 'SELECT * FROM candidatures WHERE id = ? LIMIT 1',
-        args: [candId],
-      });
-      if (prevRes.rows.length === 0) {
-        res.status(404).json({ error: 'Candidatura no encontrada para actualizar.' });
-        return;
-      }
-      const prev = mapCandidatureRow(prevRes.rows[0] as Record<string, unknown>);
-      if (
-        actor.role !== 'admin' &&
-        prev.createdByUid !== actor.uid
-      ) {
-        res.status(403).json({ error: 'Solo el creador o un Administrador puede editar esta candidatura.' });
-        return;
-      }
-      if (actor.role !== 'admin' && prev.reviewStatus === 'APROBADA') {
-        res.status(403).json({ error: 'Una candidatura aprobada solo puede ser modificada por un Administrador.' });
-        return;
-      }
-      versionNumber = prev.versionNumber + 1;
-      createdByUid = prev.createdByUid;
-      createdByName = prev.createdByName;
-      createdAt = prev.createdAt;
-      reviewedByUid = prev.reviewedByUid;
-      fiscalizacionJson = prev.fiscalizacion ? JSON.stringify(prev.fiscalizacion) : null;
-    }
-
-    const authorizedUids = Array.from(new Set([...staffUids, createdByUid, actor.uid])).slice(0, 50);
-
-    await client.execute({
-      sql: `INSERT OR REPLACE INTO candidatures (
-              id, module_type, title, movement_name, list_number, departamento, seccional,
-              sublists_json, total_candidates, required_candidates, is_complete,
-              review_status, review_comment, reviewed_by_uid, version_number,
-              fiscalizacion_json, created_by_uid, created_by_name, authorized_uids_json,
-              created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      args: [
-        candId,
-        moduleType,
-        title,
-        movementName,
-        listNumber,
-        departamento,
-        seccional,
-        JSON.stringify(sublists),
-        totalCandidates,
-        requiredCandidates,
-        isComplete ? 1 : 0,
-        reviewStatus,
-        reviewComment,
-        reviewedByUid,
-        versionNumber,
-        fiscalizacionJson,
-        createdByUid,
-        createdByName,
-        JSON.stringify(authorizedUids),
-        createdAt,
-        nowIso,
-      ],
-    });
-
-    const verId = makeId('ver');
-    await client.execute({
-      sql: `INSERT INTO list_versions (
-              id, candidature_id, module_type, title, version_number, change_note,
-              snapshot_sublists_json, total_candidates, created_by_uid, created_by_name,
-              authorized_uids_json, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      args: [
-        verId,
-        candId,
-        moduleType,
-        title,
-        versionNumber,
-        changeNote,
-        JSON.stringify(sublists),
-        totalCandidates,
-        actor.uid,
-        actor.displayName,
-        JSON.stringify(authorizedUids),
-        nowIso,
-      ],
-    });
-
-    await writeAuditLog(
-      client,
-      actor,
-      isUpdate ? 'UPDATE_CANDIDATURE' : 'CREATE_CANDIDATURE',
-      'candidature',
-      candId,
-      `${isUpdate ? 'Actualización' : 'Carga'} de candidatura "${title}" (Lista ${listNumber}, v${versionNumber}, ${totalCandidates}/${requiredCandidates} cargos, estado ${reviewStatus}).`
-    );
-
-    await createNotificationsForStaff(
-      client,
-      authorizedUids,
-      isUpdate ? `Candidatura actualizada (v${versionNumber})` : 'Nueva candidatura registrada',
-      `${title} — Lista ${listNumber} (${reviewStatus}).`,
-      'CONFIRMACION'
-    );
-
-    const savedRes = await client.execute({
-      sql: 'SELECT * FROM candidatures WHERE id = ? LIMIT 1',
-      args: [candId],
-    });
-    res.json({
-      candidature: mapCandidatureRow(savedRes.rows[0] as Record<string, unknown>),
-    });
-  } catch (err) {
-    handleApiError(res, err, 'Error guardando candidatura en Turso.');
-  }
-});
-
-app.post('/api/candidatures/:id/review', requireAuth, async (req: AuthedRequest, res: Response) => {
-  try {
-    const actor = req.staffUser!;
-    const perms = getEffectivePermissions(actor);
-    if (actor.role !== 'admin' && !(actor.role === 'revisor' && perms.modificacion)) {
-      res.status(403).json({ error: 'No posee permisos para revisar candidaturas.' });
-      return;
-    }
-    const candId = sanitizeId(String(req.params.id || ''), 'cand');
-    const status = String(req.body?.status || '');
-    const comment = String(req.body?.comment || '').trim().slice(0, 500);
-    if (!['PENDIENTE', 'INCOMPLETA', 'OBSERVADA', 'APROBADA'].includes(status)) {
-      res.status(400).json({ error: 'Estado de revisión inválido.' });
-      return;
-    }
-
-    const client = await ensureSchema();
-    const prevRes = await client.execute({
-      sql: 'SELECT * FROM candidatures WHERE id = ? LIMIT 1',
-      args: [candId],
-    });
-    if (prevRes.rows.length === 0) {
-      res.status(404).json({ error: 'Candidatura no encontrada.' });
-      return;
-    }
-    const prev = mapCandidatureRow(prevRes.rows[0] as Record<string, unknown>);
-    if (status === 'APROBADA' && !prev.isComplete) {
-      res.status(400).json({
-        error: `No se puede aprobar una candidatura incompleta (${prev.totalCandidates}/${prev.requiredCandidates} cargos).`,
-      });
-      return;
-    }
-    if (actor.role !== 'admin' && prev.reviewStatus === 'APROBADA') {
-      res.status(403).json({ error: 'Solo un Administrador puede cambiar una candidatura ya aprobada.' });
-      return;
-    }
-
-    const nowIso = new Date().toISOString();
-    await client.execute({
-      sql: `UPDATE candidatures SET review_status = ?, review_comment = ?, reviewed_by_uid = ?, updated_at = ? WHERE id = ?`,
-      args: [status, comment, actor.uid, nowIso, candId],
-    });
-
-    await writeAuditLog(
-      client,
-      actor,
-      'REVIEW_CANDIDATURE',
-      'candidature',
-      candId,
-      `Dictamen ${status} sobre "${prev.title}"${comment ? `: ${comment}` : '.'}`
-    );
-
-    await createNotificationsForStaff(
-      client,
-      [prev.createdByUid],
-      `Dictamen ${status}: ${prev.title}`,
-      comment || `Estado actualizado a ${status}.`,
-      'REVISION'
-    );
-
-    res.json({ ok: true });
-  } catch (err) {
-    handleApiError(res, err, 'Error registrando dictamen en Turso.');
-  }
-});
-
-app.post('/api/candidatures/:id/fiscalizacion', requireAuth, async (req: AuthedRequest, res: Response) => {
-  try {
-    const actor = req.staffUser!;
-    const perms = getEffectivePermissions(actor);
-    if (actor.role !== 'admin' && !perms.alta && !perms.modificacion) {
-      res.status(403).json({ error: 'No posee permisos para fiscalizar candidaturas.' });
-      return;
-    }
-    const candId = sanitizeId(String(req.params.id || ''), 'cand');
-    const client = await ensureSchema();
-    const prevRes = await client.execute({
-      sql: 'SELECT * FROM candidatures WHERE id = ? LIMIT 1',
-      args: [candId],
-    });
-    if (prevRes.rows.length === 0) {
-      res.status(404).json({ error: 'Candidatura no encontrada.' });
-      return;
-    }
-    const prev = mapCandidatureRow(prevRes.rows[0] as Record<string, unknown>);
-    if (
-      actor.role !== 'admin' &&
-      actor.role !== 'revisor' &&
-      prev.createdByUid !== actor.uid &&
-      !prev.authorizedUids.includes(actor.uid)
-    ) {
-      res.status(403).json({ error: 'Sin acceso para fiscalizar esta candidatura.' });
-      return;
-    }
-
-    const nowIso = new Date().toISOString();
-    const checklist = {
-      pagoAportePartidario: Boolean(req.body?.pagoAportePartidario),
-      fotocopiaCedula: Boolean(req.body?.fotocopiaCedula),
-      fotoCarnet3x4: Boolean(req.body?.fotoCarnet3x4),
-      aceptacionesTriplicado: Boolean(req.body?.aceptacionesTriplicado),
-      autenticacionAceptaciones: Boolean(req.body?.autenticacionAceptaciones),
-      observaciones: String(req.body?.observaciones || '').trim().slice(0, 400),
-      fiscalizadoPorUid: actor.uid,
-      fiscalizadoPorName: actor.displayName,
-      updatedAtIso: nowIso,
-    };
-
-    await client.execute({
-      sql: 'UPDATE candidatures SET fiscalizacion_json = ?, updated_at = ? WHERE id = ?',
-      args: [JSON.stringify(checklist), nowIso, candId],
-    });
-
-    await writeAuditLog(
-      client,
-      actor,
-      'UPDATE_FISCALIZACION',
-      'candidature',
-      candId,
-      `Actualización de fiscalización documental para "${prev.title}".`
-    );
-
-    res.json({ fiscalizacion: checklist });
-  } catch (err) {
-    handleApiError(res, err, 'Error guardando fiscalización en Turso.');
-  }
-});
-
-app.delete('/api/candidatures/:id', requireAuth, async (req: AuthedRequest, res: Response) => {
-  try {
-    const actor = req.staffUser!;
-    const perms = getEffectivePermissions(actor);
-    if (actor.role !== 'admin' && !perms.baja) {
-      res.status(403).json({ error: 'Su usuario no posee permiso de Baja para eliminar candidaturas.' });
-      return;
-    }
-    const candId = sanitizeId(String(req.params.id || ''), 'cand');
-    const client = await ensureSchema();
-    const prevRes = await client.execute({
-      sql: 'SELECT title FROM candidatures WHERE id = ? LIMIT 1',
-      args: [candId],
-    });
-    const title = String(prevRes.rows[0]?.title || candId);
-
-    await client.execute({
-      sql: 'DELETE FROM candidature_documents WHERE candidature_id = ?',
-      args: [candId],
-    });
-    await client.execute({
-      sql: 'DELETE FROM candidatures WHERE id = ?',
-      args: [candId],
-    });
-
-    await writeAuditLog(
-      client,
-      actor,
-      'DELETE_CANDIDATURE',
-      'candidature',
-      candId,
-      `Baja/eliminación de candidatura "${title}" en Turso.`
-    );
-    res.json({ ok: true });
-  } catch (err) {
-    handleApiError(res, err, 'Error eliminando candidatura en Turso.');
-  }
-});
-
-app.get('/api/candidatures/:id/documents', requireAuth, async (req: AuthedRequest, res: Response) => {
-  try {
-    const candId = sanitizeId(String(req.params.id || ''), 'cand');
-    const client = await ensureSchema();
-    const docsRes = await client.execute({
-      sql: 'SELECT * FROM candidature_documents WHERE candidature_id = ? ORDER BY created_at DESC',
-      args: [candId],
-    });
-    res.json({
-      documents: docsRes.rows.map((r) => ({
-        id: String(r.id),
-        candidatureId: String(r.candidature_id),
-        docType: String(r.doc_type),
-        fileName: String(r.file_name),
-        mimeType: String(r.mime_type),
-        sizeBytes: Number(r.size_bytes || 0),
-        dataUrl: String(r.data_url),
-        uploadedByUid: String(r.uploaded_by_uid),
-        uploadedByName: String(r.uploaded_by_name),
-        authorizedUids: JSON.parse(String(r.authorized_uids_json || '[]')),
-        createdAt: String(r.created_at || ''),
-      })),
-    });
-  } catch (err) {
-    handleApiError(res, err, 'Error leyendo documentos de Turso.');
-  }
-});
-
-app.post('/api/candidatures/:id/documents', requireAuth, async (req: AuthedRequest, res: Response) => {
-  try {
-    const actor = req.staffUser!;
-    const perms = getEffectivePermissions(actor);
-    if (actor.role !== 'admin' && !perms.alta && !perms.modificacion) {
-      res.status(403).json({ error: 'No posee permisos para adjuntar documentos.' });
-      return;
-    }
-    const candId = sanitizeId(String(req.params.id || ''), 'cand');
-    const client = await ensureSchema();
-    const candRes = await client.execute({
-      sql: 'SELECT * FROM candidatures WHERE id = ? LIMIT 1',
-      args: [candId],
-    });
-    if (candRes.rows.length === 0) {
-      res.status(404).json({ error: 'Candidatura no encontrada.' });
-      return;
-    }
-    const cand = mapCandidatureRow(candRes.rows[0] as Record<string, unknown>);
-    if (
-      actor.role !== 'admin' &&
-      actor.role !== 'revisor' &&
-      cand.createdByUid !== actor.uid
-    ) {
-      res.status(403).json({ error: 'Sin permiso para adjuntar archivos a esta candidatura.' });
-      return;
-    }
-
-    const dataUrl = String(req.body?.dataUrl || '');
-    const sizeBytes = Number(req.body?.sizeBytes || 0);
-    if (!dataUrl || dataUrl.length > 700000 || sizeBytes < 1 || sizeBytes > 700000) {
-      res.status(400).json({ error: 'El archivo adjunto excede el límite permitido (500 KB / 700 KB codificado).' });
-      return;
-    }
-
-    const docId = makeId('doc');
-    const nowIso = new Date().toISOString();
-    const docType = String(req.body?.docType || 'OTRO');
-    const fileName = String(req.body?.fileName || 'documento.pdf').slice(0, 160);
-    const mimeType = String(req.body?.mimeType || 'application/octet-stream').slice(0, 80);
-
-    await client.execute({
-      sql: `INSERT INTO candidature_documents (id, candidature_id, doc_type, file_name, mime_type, size_bytes, data_url, uploaded_by_uid, uploaded_by_name, authorized_uids_json, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      args: [
-        docId,
-        candId,
-        docType,
-        fileName,
-        mimeType,
-        sizeBytes,
-        dataUrl,
-        actor.uid,
-        actor.displayName,
-        JSON.stringify(cand.authorizedUids),
-        nowIso,
-      ],
-    });
-
-    await writeAuditLog(
-      client,
-      actor,
-      'UPLOAD_DOCUMENT',
-      'candidature_document',
-      docId,
-      `Documento adjunto "${fileName}" (${docType}) en candidatura ${candId}.`
-    );
-
-    res.json({
-      document: {
-        id: docId,
-        candidatureId: candId,
-        docType,
-        fileName,
-        mimeType,
-        sizeBytes,
-        dataUrl,
-        uploadedByUid: actor.uid,
-        uploadedByName: actor.displayName,
-        authorizedUids: cand.authorizedUids,
-        createdAt: nowIso,
-      },
-    });
-  } catch (err) {
-    handleApiError(res, err, 'Error guardando documento en Turso.');
-  }
-});
-
-app.delete('/api/candidatures/:id/documents/:docId', requireAuth, async (req: AuthedRequest, res: Response) => {
-  try {
-    const actor = req.staffUser!;
-    const perms = getEffectivePermissions(actor);
-    const candId = sanitizeId(String(req.params.id || ''), 'cand');
-    const docId = sanitizeId(String(req.params.docId || ''), 'doc');
-
-    const client = await ensureSchema();
-    const candRes = await client.execute({
-      sql: 'SELECT created_by_uid, review_status FROM candidatures WHERE id = ? LIMIT 1',
-      args: [candId],
-    });
-    const candRow = candRes.rows[0];
-    const canDelete =
-      actor.role === 'admin' ||
-      perms.baja ||
-      (actor.role === 'operador' &&
-        perms.modificacion &&
-        candRow &&
-        String(candRow.created_by_uid) === actor.uid &&
-        String(candRow.review_status) !== 'APROBADA');
-
-    if (!canDelete) {
-      res.status(403).json({ error: 'No posee permisos para eliminar este documento.' });
-      return;
-    }
-
-    await client.execute({
-      sql: 'DELETE FROM candidature_documents WHERE id = ? AND candidature_id = ?',
-      args: [docId, candId],
-    });
-
-    await writeAuditLog(
-      client,
-      actor,
-      'DELETE_DOCUMENT',
-      'candidature_document',
-      docId,
-      `Eliminación de documento ${docId} de candidatura ${candId}.`
-    );
-    res.json({ ok: true });
-  } catch (err) {
-    handleApiError(res, err, 'Error eliminando documento en Turso.');
-  }
-});
-
-// ---------- Users & Invitations (Admin only) ----------
-app.get('/api/users', requireAuth, async (req: AuthedRequest, res: Response) => {
-  try {
-    if (req.staffUser!.role !== 'admin') {
-      res.status(403).json({ error: 'Acceso restringido a Administradores.' });
-      return;
-    }
-    const client = await ensureSchema();
-    const [uRes, iRes] = await Promise.all([
-      client.execute('SELECT * FROM users ORDER BY email ASC'),
-      client.execute('SELECT * FROM user_invitations ORDER BY email ASC'),
-    ]);
-    res.json({
-      users: uRes.rows.map((r) => mapUserRow(r as Record<string, unknown>)),
-      invitations: iRes.rows.map((r) => ({
-        id: String(r.id),
-        email: String(r.email),
-        displayName: String(r.display_name),
-        role: String(r.role),
-        permissions: JSON.parse(String(r.permissions_json || '{}')),
-        active: Number(r.active ?? 1) === 1,
-        createdByUid: String(r.created_by_uid || ''),
-        createdAt: String(r.created_at || ''),
-        updatedAt: String(r.updated_at || ''),
-      })),
-    });
-  } catch (err) {
-    handleApiError(res, err, 'Error listando usuarios en Turso.');
-  }
-});
-
-app.post('/api/users/invitations', requireAuth, async (req: AuthedRequest, res: Response) => {
-  try {
-    const actor = req.staffUser!;
-    if (actor.role !== 'admin') {
-      res.status(403).json({ error: 'Solo un Administrador puede autorizar usuarios.' });
-      return;
-    }
-    const email = String(req.body?.email || '').trim().toLowerCase();
-    if (!email || !email.includes('@')) {
-      res.status(400).json({ error: 'Ingrese un correo electrónico válido.' });
-      return;
-    }
-    const id = normalizeInviteId(email);
-    const displayName = (String(req.body?.displayName || '').trim() || email).slice(0, 120);
-    const roleRaw = String(req.body?.role || 'operador');
-    const role: UserRole = roleRaw === 'admin' || roleRaw === 'revisor' ? roleRaw : 'operador';
-    const permsInput = req.body?.permissions as Partial<UserPermissions> | undefined;
-    const permissions: UserPermissions =
-      role === 'admin'
-        ? getDefaultPermissionsForRole('admin')
-        : {
-            alta: Boolean(permsInput?.alta),
-            baja: Boolean(permsInput?.baja),
-            modificacion: Boolean(permsInput?.modificacion),
-          };
-    const active = req.body?.active !== false;
-    const nowIso = new Date().toISOString();
-
-    const client = await ensureSchema();
-    await client.execute({
-      sql: `INSERT OR REPLACE INTO user_invitations (id, email, display_name, role, permissions_json, active, created_by_uid, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      args: [
-        id,
-        email,
-        displayName,
-        role,
-        JSON.stringify(permissions),
-        active ? 1 : 0,
-        actor.uid,
-        nowIso,
-        nowIso,
-      ],
-    });
-
-    // Sync matching existing user
-    await client.execute({
-      sql: `UPDATE users SET role = ?, active = ?, permissions_json = ?, display_name = ?, updated_at = ?
-            WHERE LOWER(email) = LOWER(?) AND uid != ?`,
-      args: [role, active ? 1 : 0, JSON.stringify(permissions), displayName, nowIso, email, actor.uid],
-    });
-
-    await writeAuditLog(
-      client,
-      actor,
-      'UPSERT_USER_INVITATION',
-      'user_invitation',
-      id,
-      `Autorización ${role} (${active ? 'Activo' : 'Suspendido'}) para ${email}.`
-    );
-
-    res.json({
-      invitation: {
-        id,
-        email,
-        displayName,
-        role,
-        permissions,
-        active,
-        createdByUid: actor.uid,
-      },
-    });
-  } catch (err) {
-    handleApiError(res, err, 'Error guardando invitación en Turso.');
-  }
-});
-
-app.delete('/api/users/invitations/:id', requireAuth, async (req: AuthedRequest, res: Response) => {
-  try {
-    const actor = req.staffUser!;
-    if (actor.role !== 'admin') {
-      res.status(403).json({ error: 'Solo un Administrador puede eliminar autorizaciones.' });
-      return;
-    }
-    const id = sanitizeId(String(req.params.id || ''), 'inv');
-    const client = await ensureSchema();
-    await client.execute({
-      sql: 'DELETE FROM user_invitations WHERE id = ?',
-      args: [id],
-    });
-    await writeAuditLog(
-      client,
-      actor,
-      'DELETE_USER_INVITATION',
-      'user_invitation',
-      id,
-      `Eliminación de autorización ${id}.`
-    );
-    res.json({ ok: true });
-  } catch (err) {
-    handleApiError(res, err, 'Error eliminando invitación en Turso.');
-  }
-});
-
-app.put('/api/users/:uid', requireAuth, async (req: AuthedRequest, res: Response) => {
-  try {
-    const actor = req.staffUser!;
-    if (actor.role !== 'admin') {
-      res.status(403).json({ error: 'Solo un Administrador puede modificar usuarios.' });
-      return;
-    }
-    const uid = sanitizeId(String(req.params.uid || ''), 'usr');
-    const roleRaw = String(req.body?.role || 'operador');
-    const role: UserRole = roleRaw === 'admin' || roleRaw === 'revisor' ? roleRaw : 'operador';
-    const active = req.body?.active !== false;
-    const permsInput = req.body?.permissions as Partial<UserPermissions> | undefined;
-    const permissions: UserPermissions =
-      role === 'admin'
-        ? getDefaultPermissionsForRole('admin')
-        : {
-            alta: Boolean(permsInput?.alta),
-            baja: Boolean(permsInput?.baja),
-            modificacion: Boolean(permsInput?.modificacion),
-          };
-    const displayName = req.body?.displayName ? String(req.body.displayName).trim().slice(0, 120) : null;
-    const nowIso = new Date().toISOString();
-
-    const client = await ensureSchema();
-    if (displayName) {
-      await client.execute({
-        sql: 'UPDATE users SET role = ?, active = ?, permissions_json = ?, display_name = ?, updated_at = ? WHERE uid = ?',
-        args: [role, active ? 1 : 0, JSON.stringify(permissions), displayName, nowIso, uid],
-      });
-    } else {
-      await client.execute({
-        sql: 'UPDATE users SET role = ?, active = ?, permissions_json = ?, updated_at = ? WHERE uid = ?',
-        args: [role, active ? 1 : 0, JSON.stringify(permissions), nowIso, uid],
-      });
-    }
-
-    await writeAuditLog(
-      client,
-      actor,
-      'UPDATE_USER_ROLE',
-      'user',
-      uid,
-      `Actualización de usuario ${uid}: rol ${role}, estado ${active ? 'Activo' : 'Suspendido'}.`
-    );
-    res.json({ ok: true });
-  } catch (err) {
-    handleApiError(res, err, 'Error actualizando usuario en Turso.');
-  }
-});
-
-app.delete('/api/users/:uid', requireAuth, async (req: AuthedRequest, res: Response) => {
-  try {
-    const actor = req.staffUser!;
-    if (actor.role !== 'admin') {
-      res.status(403).json({ error: 'Solo un Administrador puede eliminar usuarios.' });
-      return;
-    }
-    const uid = sanitizeId(String(req.params.uid || ''), 'usr');
-    if (uid === actor.uid) {
-      res.status(400).json({ error: 'No puede eliminar su propio usuario.' });
-      return;
-    }
-    const client = await ensureSchema();
-    await client.execute({
-      sql: 'DELETE FROM users WHERE uid = ?',
-      args: [uid],
-    });
-    await writeAuditLog(
-      client,
-      actor,
-      'DELETE_USER',
-      'user',
-      uid,
-      `Eliminación de usuario ${uid}.`
-    );
-    res.json({ ok: true });
-  } catch (err) {
-    handleApiError(res, err, 'Error eliminando usuario en Turso.');
-  }
-});
-
-// ---------- Notifications ----------
-app.post('/api/notifications/:id/read', requireAuth, async (req: AuthedRequest, res: Response) => {
-  try {
-    const actor = req.staffUser!;
-    const id = sanitizeId(String(req.params.id || ''), 'notif');
-    const client = await ensureSchema();
-    if (actor.role === 'admin') {
-      await client.execute({ sql: 'UPDATE notifications SET read = 1 WHERE id = ?', args: [id] });
-    } else {
-      await client.execute({
-        sql: 'UPDATE notifications SET read = 1 WHERE id = ? AND target_uid = ?',
-        args: [id, actor.uid],
-      });
-    }
-    res.json({ ok: true });
-  } catch (err) {
-    handleApiError(res, err, 'Error actualizando notificación en Turso.');
-  }
-});
-
-// ---------- Turso Backup & Import (Admin only) ----------
-app.get('/api/migration/backup', requireAuth, async (req: AuthedRequest, res: Response) => {
-  try {
-    const actor = req.staffUser!;
-    if (actor.role !== 'admin') {
-      res.status(403).json({ error: 'Solo un Administrador puede exportar respaldos.' });
-      return;
-    }
-    const client = await ensureSchema();
-    const [seatRes, padronRes, candRes, docsRes, verRes, invRes] = await Promise.all([
-      client.execute("SELECT data_json FROM seat_parameters WHERE id = 'anr_2027' LIMIT 1"),
-      client.execute(`SELECT ${padronSelectSql} FROM "${activePadronTable}" LIMIT 10000`),
-      client.execute('SELECT * FROM candidatures'),
-      client.execute('SELECT * FROM candidature_documents'),
-      client.execute('SELECT * FROM list_versions'),
-      client.execute('SELECT * FROM user_invitations'),
-    ]);
-
-    const docsByCand = new Map<string, unknown[]>();
-    for (const r of docsRes.rows) {
-      const cid = String(r.candidature_id);
-      const arr = docsByCand.get(cid) || [];
-      arr.push({
-        id: String(r.id),
-        candidatureId: cid,
-        docType: String(r.doc_type),
-        fileName: String(r.file_name),
-        mimeType: String(r.mime_type),
-        sizeBytes: Number(r.size_bytes || 0),
-        dataUrl: String(r.data_url),
-        uploadedByUid: String(r.uploaded_by_uid),
-        uploadedByName: String(r.uploaded_by_name),
-        authorizedUids: JSON.parse(String(r.authorized_uids_json || '[]')),
-      });
-      docsByCand.set(cid, arr);
-    }
-
-    const candidatures = candRes.rows.map((r) => {
-      const mapped = mapCandidatureRow(r as Record<string, unknown>);
-      return {
-        ...mapped,
-        documents: docsByCand.get(mapped.id) || [],
-      };
-    });
-
-    res.json({
-      schemaVersion: 1,
-      exportedAt: new Date().toISOString(),
-      sourceProjectId: 'turso',
-      sourceDatabaseId: activePadronTable,
-      seatParams: seatRes.rows[0]?.data_json ? JSON.parse(String(seatRes.rows[0].data_json)) : null,
-      padronRecords: padronRes.rows.map((r) => mapPadronRow(r as Record<string, unknown>)),
-      candidatures,
-      listVersions: verRes.rows.map((r) => ({
-        id: String(r.id),
-        candidatureId: String(r.candidature_id),
-        moduleType: String(r.module_type),
-        title: String(r.title),
-        versionNumber: Number(r.version_number || 1),
-        changeNote: String(r.change_note || ''),
-        snapshotSublists: JSON.parse(String(r.snapshot_sublists_json || '[]')),
-        totalCandidates: Number(r.total_candidates || 0),
-        createdByUid: String(r.created_by_uid),
-        createdByName: String(r.created_by_name),
-        authorizedUids: JSON.parse(String(r.authorized_uids_json || '[]')),
-      })),
-      userInvitations: invRes.rows.map((r) => ({
-        id: String(r.id),
-        email: String(r.email),
-        displayName: String(r.display_name),
-        role: String(r.role),
-        permissions: JSON.parse(String(r.permissions_json || '{}')),
-        active: Number(r.active ?? 1) === 1,
-        createdByUid: String(r.created_by_uid || ''),
-      })),
-    });
-  } catch (err) {
-    handleApiError(res, err, 'Error exportando respaldo desde Turso.');
-  }
-});
-
-app.post('/api/migration/import', requireAuth, async (req: AuthedRequest, res: Response) => {
-  try {
-    const actor = req.staffUser!;
-    if (actor.role !== 'admin') {
-      res.status(403).json({ error: 'Solo un Administrador puede importar respaldos.' });
-      return;
-    }
-    const backup = (req.body || {}) as Record<string, unknown>;
-    const client = await ensureSchema();
-    const nowIso = new Date().toISOString();
-
-    let hasSeatParams = false;
-    if (backup.seatParams && typeof backup.seatParams === 'object') {
-      const sp = { ...(backup.seatParams as Record<string, unknown>), id: 'anr_2027', updatedByUid: actor.uid, updatedAt: nowIso };
-      await client.execute({
-        sql: `INSERT OR REPLACE INTO seat_parameters (id, data_json, updated_by_uid, updated_at) VALUES ('anr_2027', ?, ?, ?)`,
-        args: [JSON.stringify(sp), actor.uid, nowIso],
-      });
-      hasSeatParams = true;
-    }
-
-    let invitationsCount = 0;
-    const invs = Array.isArray(backup.userInvitations) ? backup.userInvitations : [];
-    for (const rawInv of invs) {
-      if (!rawInv || typeof rawInv !== 'object') continue;
-      const inv = rawInv as Record<string, unknown>;
-      const email = String(inv.email || '').trim().toLowerCase();
-      if (!email) continue;
-      const id = normalizeInviteId(email);
-      await client.execute({
-        sql: `INSERT OR REPLACE INTO user_invitations (id, email, display_name, role, permissions_json, active, created_by_uid, created_at, updated_at)
-              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        args: [
-          id,
-          email,
-          String(inv.displayName || email).slice(0, 120),
-          String(inv.role || 'operador'),
-          JSON.stringify(inv.permissions || getDefaultPermissionsForRole('operador')),
-          inv.active === false ? 0 : 1,
-          actor.uid,
-          nowIso,
-          nowIso,
-        ],
-      });
-      invitationsCount++;
-    }
-
-    // padron2026 en Turso es de solo lectura: no se modifica durante importación de respaldos
-    const padronCount = 0;
-
-    let candidaturesCount = 0;
-    let documentsCount = 0;
-    const rawCands = Array.isArray(backup.candidatures) ? backup.candidatures : [];
-    for (const rawCand of rawCands) {
-      if (!rawCand || typeof rawCand !== 'object') continue;
-      const c = rawCand as Record<string, unknown>;
-      const cid = sanitizeId(String(c.id || ''), 'cand');
-      await client.execute({
-        sql: `INSERT OR REPLACE INTO candidatures (
-                id, module_type, title, movement_name, list_number, departamento, seccional,
-                sublists_json, total_candidates, required_candidates, is_complete,
-                review_status, review_comment, reviewed_by_uid, version_number,
-                fiscalizacion_json, created_by_uid, created_by_name, authorized_uids_json,
-                created_at, updated_at
-              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        args: [
-          cid,
-          String(c.moduleType || 'NACIONAL_PRESIDENCIA'),
-          String(c.title || 'Candidatura').slice(0, 180),
-          String(c.movementName || 'Colorado Añeteté - Arnoldo Wiens Presidente 2028').slice(0, 120),
-          String(c.listNumber || '1').slice(0, 20),
-          String(c.departamento || '').slice(0, 60),
-          String(c.seccional || '').slice(0, 80),
-          JSON.stringify(c.sublists || []),
-          Math.max(1, Number(c.totalCandidates || 1)),
-          Math.max(1, Number(c.requiredCandidates || 1)),
-          c.isComplete ? 1 : 0,
-          String(c.reviewStatus || 'PENDIENTE'),
-          String(c.reviewComment || '').slice(0, 500),
-          String(c.reviewedByUid || ''),
-          Math.max(1, Number(c.versionNumber || 1)),
-          c.fiscalizacion ? JSON.stringify(c.fiscalizacion) : null,
-          actor.uid,
-          String(c.createdByName || actor.displayName).slice(0, 120),
-          JSON.stringify([actor.uid]),
-          nowIso,
-          nowIso,
-        ],
-      });
-      candidaturesCount++;
-
-      const docs = Array.isArray(c.documents) ? c.documents : [];
-      for (const rawDoc of docs) {
-        if (!rawDoc || typeof rawDoc !== 'object') continue;
-        const d = rawDoc as Record<string, unknown>;
-        const did = sanitizeId(String(d.id || ''), 'doc');
-        await client.execute({
-          sql: `INSERT OR REPLACE INTO candidature_documents (id, candidature_id, doc_type, file_name, mime_type, size_bytes, data_url, uploaded_by_uid, uploaded_by_name, authorized_uids_json, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-          args: [
-            did,
-            cid,
-            String(d.docType || 'OTRO'),
-            String(d.fileName || 'documento.pdf').slice(0, 160),
-            String(d.mimeType || 'application/octet-stream').slice(0, 80),
-            Math.max(1, Number(d.sizeBytes || 1)),
-            String(d.dataUrl || ''),
-            actor.uid,
-            String(d.uploadedByName || actor.displayName).slice(0, 120),
-            JSON.stringify([actor.uid]),
-            nowIso,
-          ],
-        });
-        documentsCount++;
-      }
-    }
-
-    let versionsCount = 0;
-    const rawVers = Array.isArray(backup.listVersions) ? backup.listVersions : [];
-    for (const rawVer of rawVers) {
-      if (!rawVer || typeof rawVer !== 'object') continue;
-      const v = rawVer as Record<string, unknown>;
-      const vid = sanitizeId(String(v.id || ''), 'ver');
-      await client.execute({
-        sql: `INSERT OR REPLACE INTO list_versions (id, candidature_id, module_type, title, version_number, change_note, snapshot_sublists_json, total_candidates, created_by_uid, created_by_name, authorized_uids_json, created_at)
-              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        args: [
-          vid,
-          sanitizeId(String(v.candidatureId || ''), 'cand'),
-          String(v.moduleType || 'NACIONAL_PRESIDENCIA'),
-          String(v.title || 'Versión').slice(0, 180),
-          Math.max(1, Number(v.versionNumber || 1)),
-          String(v.changeNote || 'Versión migrada').slice(0, 300),
-          JSON.stringify(v.snapshotSublists || []),
-          Math.max(1, Number(v.totalCandidates || 1)),
-          actor.uid,
-          String(v.createdByName || actor.displayName).slice(0, 120),
-          JSON.stringify([actor.uid]),
-          nowIso,
-        ],
-      });
-      versionsCount++;
-    }
-
-    await writeAuditLog(
-      client,
-      actor,
-      'MIGRATE_TO_TURSO',
-      'database',
-      'turso',
-      `Importación completa en Turso: ${padronCount} padrón, ${candidaturesCount} candidaturas, ${documentsCount} documentos.`
-    );
-
-    res.json({
-      padronCount,
-      candidaturesCount,
-      documentsCount,
-      versionsCount,
-      invitationsCount,
-      hasSeatParams,
-    });
-  } catch (err) {
-    handleApiError(res, err, 'Error importando respaldo en Turso.');
-  }
+app.all('/api/*', (_req: Request, res: Response) => {
+  res.status(404).json({
+    error: 'Ruta API no disponible. Turso es de solo lectura para Padrón 2026; toda escritura se realiza en Firebase Firestore.',
+  });
 });
 
 // ---------- Vite / Static Frontend ----------

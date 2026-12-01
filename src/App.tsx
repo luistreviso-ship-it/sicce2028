@@ -100,7 +100,6 @@ function mergePadronLists(
 function AppContent() {
   const [authReady, setAuthReady] = useState(false);
   const [currentUser, setCurrentUser] = useState<UserProfile | null>(null);
-  const [fbSignedInEmail, setFbSignedInEmail] = useState<string | null>(null);
   const [tursoNotConfigured, setTursoNotConfigured] = useState(false);
   const [loginLoading, setLoginLoading] = useState(false);
   const [loginError, setLoginError] = useState<string | null>(null);
@@ -143,6 +142,7 @@ function AppContent() {
       }
       if (resolvedSeatParams) setSeatParams(resolvedSeatParams);
 
+      setTursoNotConfigured(Boolean(boot.padronStats.tursoNotConfigured));
       setPadronTotalCount(boot.padronStats.totalCount);
       setPadronCatalog((prev) => mergePadronLists(prev, boot.padronStats.sampleRecords));
       setCandidatures(boot.candidatures);
@@ -152,34 +152,34 @@ function AppContent() {
       setStaffProfiles(boot.staffProfiles);
       setUserInvitations(boot.userInvitations);
 
-      const candCedulas = Array.from(
-        new Set(
-          boot.candidatures.flatMap((c) =>
-            c.sublists.flatMap((s) => s.candidates.map((cand) => cand.numero_ced))
+      if (!boot.padronStats.tursoNotConfigured) {
+        const candCedulas = Array.from(
+          new Set(
+            boot.candidatures.flatMap((c) =>
+              c.sublists.flatMap((s) => s.candidates.map((cand) => cand.numero_ced))
+            )
           )
-        )
-      ).filter(Boolean);
+        ).filter(Boolean);
 
-      if (candCedulas.length > 0) {
-        for (let i = 0; i < candCedulas.length; i += 400) {
-          await lookupPadronBatch(candCedulas.slice(i, i + 400));
+        if (candCedulas.length > 0) {
+          for (let i = 0; i < candCedulas.length; i += 400) {
+            await lookupPadronBatch(candCedulas.slice(i, i + 400)).catch(() => {});
+          }
         }
       }
     },
     []
   );
 
-  // Auth listener & Turso session bootstrap
+  // Auth listener & Firebase Firestore + Read-Only Turso Padrón bootstrap
   useEffect(() => {
     const unsub = onAuthStateChanged(auth, async (fbUser) => {
       if (!fbUser) {
         setCurrentUser(null);
-        setFbSignedInEmail(null);
         setTursoNotConfigured(false);
         setAuthReady(true);
         return;
       }
-      setFbSignedInEmail(fbUser.email || null);
       setDataLoading(true);
       setLoginError(null);
       try {
@@ -187,16 +187,15 @@ function AppContent() {
         setCurrentUser(profile);
         setTursoNotConfigured(false);
         if (profile.active) {
-          const boot = await fetchBootstrapData();
+          const boot = await fetchBootstrapData(profile);
           await applyBootstrapPayload(boot, profile);
         }
       } catch (err) {
         if (err instanceof TursoApiError && err.code === 'TURSO_NOT_CONFIGURED') {
           setTursoNotConfigured(true);
-          setCurrentUser(null);
         } else {
           setLoginError(
-            err instanceof Error ? err.message : 'Error al conectar con Turso.'
+            err instanceof Error ? err.message : 'Error al conectar con Firebase.'
           );
         }
       } finally {
@@ -210,14 +209,13 @@ function AppContent() {
   const refreshCollections = useCallback(async () => {
     if (!currentUser || !currentUser.active) return;
     try {
-      const boot = await fetchBootstrapData();
+      const boot = await fetchBootstrapData(currentUser);
       await applyBootstrapPayload(boot, currentUser);
-      setTursoNotConfigured(false);
     } catch (err) {
       if (err instanceof TursoApiError && err.code === 'TURSO_NOT_CONFIGURED') {
         setTursoNotConfigured(true);
       } else {
-        console.error('Error actualizando datos desde Turso:', err);
+        console.error('Error actualizando datos desde Firebase/Turso:', err);
       }
     }
   }, [currentUser, applyBootstrapPayload]);
@@ -292,52 +290,6 @@ function AppContent() {
           <p className="text-xs text-slate-500">
             {DEFAULT_MOVEMENT_NAME} · Sincronizando PadronANR y parámetros electorales...
           </p>
-        </div>
-      </div>
-    );
-  }
-
-  if (tursoNotConfigured) {
-    return (
-      <div className="min-h-screen bg-[#F8FAFC] flex items-center justify-center p-6">
-        <div className="max-w-lg w-full bg-white border border-slate-200 rounded-xl p-8 space-y-4">
-          <div className="flex items-center gap-3">
-            <div className="w-10 h-10 rounded-lg bg-amber-50 border border-amber-200 flex items-center justify-center text-amber-800 shrink-0">
-              <Database className="w-5 h-5" />
-            </div>
-            <div>
-              <h1 className="text-base font-bold text-slate-900">
-                Conexión a Turso pendiente de configuración
-              </h1>
-              <p className="text-xs text-slate-500">
-                Sesión verificada: {fbSignedInEmail || 'Usuario autenticado'}
-              </p>
-            </div>
-          </div>
-          <p className="text-xs text-slate-700 leading-relaxed">
-            Para consultar el <strong className="font-semibold">PadronANR</strong> y registrar candidaturas directamente en Turso (sin base de datos local), configure las variables de entorno del servidor en{' '}
-            <strong className="font-semibold">AI Studio → Settings → Secrets</strong>:
-          </p>
-          <ul className="text-xs font-mono bg-slate-50 border border-slate-200 rounded-lg p-3 space-y-1 text-slate-800">
-            <li>TURSO_DATABASE_URL = libsql://tu-base.turso.io</li>
-            <li>TURSO_AUTH_TOKEN = tu-token-de-turso</li>
-          </ul>
-          <div className="flex flex-wrap items-center justify-end gap-2 pt-2">
-            <button
-              type="button"
-              onClick={() => void handleSignOut()}
-              className="px-3.5 py-2 border border-slate-300 bg-white text-slate-700 text-xs font-semibold rounded-lg hover:bg-slate-50 cursor-pointer"
-            >
-              Cerrar Sesión
-            </button>
-            <button
-              type="button"
-              onClick={() => window.location.reload()}
-              className="px-4 py-2 bg-[#B91C1C] text-white text-xs font-semibold rounded-lg hover:bg-[#991B1B] cursor-pointer"
-            >
-              Reintentar Conexión con Turso
-            </button>
-          </div>
         </div>
       </div>
     );
@@ -620,19 +572,34 @@ function AppContent() {
 
         {/* Viewport Workspace */}
         <main className="flex-1 p-6 lg:p-8 max-w-7xl w-full mx-auto">
-          {padronTotalCount === 0 && (
+          {tursoNotConfigured ? (
             <div className="mb-6 bg-amber-50 border border-amber-200 rounded-xl p-4 text-xs text-amber-900 flex flex-wrap items-center justify-between gap-3">
               <span>
-                No se detectaron registros disponibles en la tabla padron2026 de Turso. Verifique la conexión o consulte una cédula desde Base PadronANR.
+                Firebase Firestore está activo para escritura y gestión. Para consultar el Padrón 2026 en Turso (solo lectura), configure TURSO_DATABASE_URL y TURSO_AUTH_TOKEN en las variables de entorno del servidor.
               </span>
               <button
                 type="button"
-                onClick={() => handleRouteChange('padron')}
+                onClick={() => void refreshCollections()}
                 className="px-3 py-1.5 bg-amber-900 text-white text-xs font-semibold rounded-lg hover:bg-amber-800 cursor-pointer whitespace-nowrap"
               >
-                Ir a Base PadronANR
+                Reintentar Padrón Turso
               </button>
             </div>
+          ) : (
+            padronTotalCount === 0 && (
+              <div className="mb-6 bg-amber-50 border border-amber-200 rounded-xl p-4 text-xs text-amber-900 flex flex-wrap items-center justify-between gap-3">
+                <span>
+                  No se detectaron registros disponibles en la tabla Padrón 2026 de Turso (solo lectura). Verifique la conexión o consulte una cédula desde Base PadronANR.
+                </span>
+                <button
+                  type="button"
+                  onClick={() => handleRouteChange('padron')}
+                  className="px-3 py-1.5 bg-amber-900 text-white text-xs font-semibold rounded-lg hover:bg-amber-800 cursor-pointer whitespace-nowrap"
+                >
+                  Ir a Base PadronANR
+                </button>
+              </div>
+            )
           )}
 
           {route === 'dashboard' && (

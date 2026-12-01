@@ -133,7 +133,7 @@
         "totalCandidates": { "type": "number" },
         "requiredCandidates": { "type": "number" },
         "isComplete": { "type": "boolean" },
-        "reviewStatus": { "type": "string", "enum": ["PENDIENTE", "APROBADA", "OBSERVADA"] },
+        "reviewStatus": { "type": "string", "enum": ["PENDIENTE", "INCOMPLETA", "OBSERVADA", "APROBADA"] },
         "reviewComment": { "type": "string", "maxLength": 500 },
         "reviewedByUid": { "type": "string", "maxLength": 128 },
         "versionNumber": { "type": "number" },
