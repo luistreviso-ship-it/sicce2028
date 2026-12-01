@@ -577,7 +577,7 @@ function AppContent() {
           {tursoNotConfigured ? (
             <div className="mb-6 bg-amber-50 border border-amber-200 rounded-xl p-4 text-xs text-amber-900 flex flex-wrap items-center justify-between gap-3">
               <span>
-                Firebase Firestore está activo para escritura y gestión. Para consultar el Padrón 2026 en Turso (solo lectura), configure TURSO_DATABASE_URL y TURSO_AUTH_TOKEN en las variables de entorno del servidor.
+                Firebase Firestore está activo para escritura y gestión. Para operar el Padrón 2026 en Turso (lectura y escritura), configure TURSO_DATABASE_URL y TURSO_AUTH_TOKEN en las variables de entorno del servidor.
               </span>
               <button
                 type="button"
@@ -590,7 +590,7 @@ function AppContent() {
           ) : padronError ? (
             <div className="mb-6 bg-amber-50 border border-amber-200 rounded-xl p-4 text-xs text-amber-900 flex flex-wrap items-center justify-between gap-3">
               <span>
-                No se pudo conectar con el Padrón 2026 en Turso (solo lectura): {padronError}
+                No se pudo conectar con el Padrón 2026 en Turso: {padronError}
               </span>
               <button
                 type="button"
@@ -604,7 +604,7 @@ function AppContent() {
             padronTotalCount === 0 && (
               <div className="mb-6 bg-amber-50 border border-amber-200 rounded-xl p-4 text-xs text-amber-900 flex flex-wrap items-center justify-between gap-3">
                 <span>
-                  No se detectaron registros disponibles en la tabla Padrón 2026 de Turso (solo lectura). Verifique la conexión o consulte una cédula desde Base PadronANR.
+                  No se detectaron registros disponibles en la tabla Padrón 2026 de Turso. Verifique la conexión o consulte una cédula desde Base PadronANR.
                 </span>
                 <button
                   type="button"

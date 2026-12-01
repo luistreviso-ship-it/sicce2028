@@ -64,7 +64,7 @@ export const DatabaseMigrationPanel: React.FC<DatabaseMigrationPanelProps> = ({
       link.click();
       URL.revokeObjectURL(url);
       setNotice(
-        `Respaldo descargado desde Firebase: ${backup.candidatures.length} candidatura(s), ${countDocuments(backup)} documento(s) y ${backup.userInvitations.length} invitación(es). (Padrón 2026 permanece en Turso solo lectura).`
+        `Respaldo descargado desde Firebase: ${backup.candidatures.length} candidatura(s), ${countDocuments(backup)} documento(s) y ${backup.userInvitations.length} invitación(es).`
       );
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'No se pudo exportar el respaldo.');
@@ -136,7 +136,7 @@ export const DatabaseMigrationPanel: React.FC<DatabaseMigrationPanelProps> = ({
         setProgress
       );
       setNotice(
-        `Migración completada en Firebase Firestore: ${summary.candidaturesCount} candidatura(s), ${summary.documentsCount} documento(s), ${summary.versionsCount} versión(es) y ${summary.invitationsCount} usuario(s) pre-autorizado(s). (Padrón 2026 en Turso solo lectura).`
+        `Migración completada en Firebase Firestore: ${summary.candidaturesCount} candidatura(s), ${summary.documentsCount} documento(s), ${summary.versionsCount} versión(es) y ${summary.invitationsCount} usuario(s) pre-autorizado(s).`
       );
       setStagedBackup(null);
       setStagedOriginLabel(null);
@@ -160,7 +160,7 @@ export const DatabaseMigrationPanel: React.FC<DatabaseMigrationPanelProps> = ({
           <span>
             Escritura activa:{' '}
             <strong className="font-mono text-slate-900">Firebase Firestore</strong> · Padrón 2026:{' '}
-            <strong className="font-mono text-slate-900">Turso (Solo lectura)</strong> ·
+            <strong className="font-mono text-slate-900">Turso (Lectura y escritura)</strong> ·
             Administrador: <strong className="font-mono text-slate-900">{currentUser.email}</strong>
           </span>
         </div>

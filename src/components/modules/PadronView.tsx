@@ -181,14 +181,14 @@ export const PadronView: React.FC<PadronViewProps> = ({
               Consulta de Padrón Electoral padron2026 (Turso)
             </h2>
             <p className="text-xs text-slate-500 mt-0.5 tabular-nums">
-              {effectiveTotal.toLocaleString('es-PY')} registros en Turso · Solo lectura · Índice de búsqueda:{' '}
+              {effectiveTotal.toLocaleString('es-PY')} registros en Turso · Lectura y escritura · Índice de búsqueda:{' '}
               <span className="font-mono font-semibold text-slate-700">numero_ced</span>
             </p>
           </div>
 
           <span className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-slate-100 border border-slate-200 rounded-lg text-xs font-semibold text-slate-700">
             <Database className="w-3.5 h-3.5 text-[#B91C1C]" />
-            Consulta en Formulario (Solo Lectura)
+            Consulta en Formulario (Lectura y Escritura)
           </span>
         </div>
 
