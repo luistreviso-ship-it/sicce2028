@@ -17,10 +17,14 @@ function getFirebaseProjectId(): string {
   try {
     const raw = fs.readFileSync(CONFIG_PATH, 'utf8');
     const parsed = JSON.parse(raw) as FirebaseAppletConfig;
-    return String(parsed.projectId || '').trim();
+    const id = String(parsed.projectId || '').trim();
+    if (id) return id;
   } catch {
-    return '';
+    // Fall back to environment variable when deployed without JSON file in cwd
   }
+  return String(
+    process.env.FIREBASE_PROJECT_ID || process.env.VITE_FIREBASE_PROJECT_ID || ''
+  ).trim();
 }
 
 const BOOTSTRAPPED_ADMIN_EMAILS = new Set([
@@ -2448,7 +2452,10 @@ app.post('/api/migration/import', requireAuth, async (req: AuthedRequest, res: R
 // ---------- Vite / Static Frontend ----------
 async function startServer() {
   if (process.env.NODE_ENV !== 'production') {
-    const { createServer: createViteServer } = await import('vite');
+    const vitePkg = 'vite';
+    const { createServer: createViteServer } = (await import(
+      vitePkg
+    )) as typeof import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true, hmr: false, ws: false },
       appType: 'spa',
@@ -2486,4 +2493,8 @@ async function startServer() {
   });
 }
 
-void startServer();
+if (!process.env.VERCEL) {
+  void startServer();
+}
+
+export default app;
