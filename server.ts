@@ -552,6 +552,13 @@ function mapPadronRow(r: Record<string, unknown>) {
 // ---------- Express App & Stateless Auth Middleware ----------
 const app = express();
 app.use(express.json({ limit: '1mb' }));
+app.use((_req: Request, res: Response, next: NextFunction) => {
+  res.setHeader('Cross-Origin-Opener-Policy', 'same-origin-allow-popups');
+  next();
+});
+app.get('/favicon.ico', (_req: Request, res: Response) => {
+  res.status(204).end();
+});
 
 async function requireAuth(req: AuthedRequest, res: Response, next: NextFunction) {
   try {
@@ -615,6 +622,26 @@ app.get('/api/health', async (_req: Request, res: Response) => {
   } catch (err) {
     handleApiError(res, err, 'Error verificando conexión de solo lectura con Turso.');
   }
+});
+
+// Stateless Firebase ID token session check (keeps cached clients compatible without touching Turso)
+app.post('/api/auth/session', requireAuth, (req: AuthedRequest, res: Response) => {
+  const authUser = req.authUser!;
+  const isAdmin =
+    authUser.email.toLowerCase() === 'fcinmobiliariapy@gmail.com' ||
+    authUser.email.toLowerCase() === 'luistreviso@gmail.com';
+  res.json({
+    user: {
+      uid: authUser.uid,
+      email: authUser.email,
+      displayName: authUser.displayName,
+      role: isAdmin ? 'admin' : 'operador',
+      active: true,
+      permissions: isAdmin
+        ? { alta: true, baja: true, modificacion: true }
+        : { alta: true, baja: false, modificacion: true },
+    },
+  });
 });
 
 // ---------- Padron 2026 Read-Only Routes (Turso, indexed by idx_cedula & idx_padron_seccional) ----------
@@ -895,8 +922,17 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(ROOT_DIR, 'dist');
-    app.use(express.static(distDir));
+    app.use(
+      express.static(distDir, {
+        setHeaders: (res, filePath) => {
+          if (filePath.endsWith(`${path.sep}index.html`)) {
+            res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+          }
+        },
+      })
+    );
     app.get('*', (_req: Request, res: Response) => {
+      res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
       res.sendFile(path.resolve(distDir, 'index.html'));
     });
   }
